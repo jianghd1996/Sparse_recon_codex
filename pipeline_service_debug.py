@@ -11,6 +11,7 @@ from pathlib import Path
 import argparse
 import shutil
 import cv2
+from PIL import Image
 os.environ["MKL_THREADING_LAYER"] = "GNU"
 import torch
 import ffmpeg
@@ -20,7 +21,7 @@ import torch.multiprocessing as mp
 
 from utils.extract_for_edit import copy_colmap_project
 
-from utils.cv_tools import Segmentation, insert_img_in_src, merge_videos, images_to_video, extract_images_from_vid, crop_image, drop_img_icc, resize_img
+from utils.cv_tools import Segmentation, insert_img_in_src, merge_videos, images_to_video, extract_images_from_vid, crop_image, drop_img_icc
 from utils.cv_tools import align_images_resolution, get_crop_ratio, get_crop_ratio_w_face_track, remove_frames_by_index_opencv
 from utils.face_detector_retina import FaceDetector
 from utils.utils import calculate_md5, DictToObject
@@ -362,6 +363,7 @@ class SparseRecon:
             "index": gen_index,
             "guidance_scale": 0.0,
             "img_size": self.img_size,
+            "save_img_size": self.reconstruction_size,
             "input_video": input_video,
             "save_img_ids": segment_index,
             "save_video": self.debug,
@@ -467,18 +469,12 @@ class SparseRecon:
 
         self.img_size = (width, height)
 
-        # Independent stages: ICC conversion keeps the input dimensions and
-        # writes image_icc/. Resize reads the current stage and writes image_resize/.
+        # ICC conversion remains an independent input stage.
+        # use_resize_drop only controls reconstruction output dimensions below.
         if self.args.use_input_icc_drop:
             img_icc_path = os.path.join(work_dir, "image_icc")
             drop_img_icc(self.img_path, img_icc_path)
             self.img_path = img_icc_path
-
-        if self.args.use_resize_drop:
-            print(f"resize images for matching")
-            img_resize_path = os.path.join(work_dir, "image_resize")
-            resize_img(self.img_path, img_resize_path, self.img_size)
-            self.img_path = img_resize_path
 
         end_T = time.time()
         logger.info(f"initialization took time: {end_T-st_T_total}s")
@@ -544,6 +540,12 @@ class SparseRecon:
             self.max_frames = 80
 
 
+        # Keep DA3 / video conditioning inputs unchanged; align only saved
+        # reconstruction images and their COLMAP cameras.
+        with Image.open(os.path.join(self.img_path, self.list_imgs[0])) as image:
+            self.reconstruction_size = self.img_size if self.args.use_resize_drop else image.size
+        logger.info(f"Reconstruction output size: {self.reconstruction_size} (width, height)")
+
         # 进行画面裁剪，实现局部增强
         # 这里涉及两次，
         #   第一次得到crop ratio给到前馈式用于轨迹生成
@@ -604,6 +606,7 @@ class SparseRecon:
                 view_num: int
                 crop_ratio: float
                 extra_view: list
+                export_size: tuple
 
             render_result = self.run_DA3.infer(args=DA3Params(
                 data_path=self.img_path,
@@ -611,7 +614,8 @@ class SparseRecon:
                 gs_render_path=self.gs_render_path,
                 view_num=self.args.view_num,
                 crop_ratio=crop_ratio,
-                extra_view=[self.args.use_view_extrapolation, self.is_livephoto] # 默认只有单图才走livephoto模式 
+                extra_view=[self.args.use_view_extrapolation, self.is_livephoto], # 默认只有单图才走livephoto模式
+                export_size=self.reconstruction_size,
             ))
             if self.debug:
                 debug_video_path = os.path.join(self.gs_render_path, "gs_render.mp4")
@@ -716,7 +720,7 @@ class SparseRecon:
 
             if not self.save_necessary_only:
                 merge_videos(self.gen_vid_path, self.vid_path)
-                extract_images_from_vid(self.vid_path, img_extract_path, self.args.gen_vid_fps, self.img_size)
+                extract_images_from_vid(self.vid_path, img_extract_path, self.args.gen_vid_fps, self.reconstruction_size)
                 # True inputs are appended below under collision-free COLMAP names.
             
             gen_vid_time = time.time() - st_T
@@ -728,6 +732,7 @@ class SparseRecon:
             st_T = time.time()
             reconstruction_frame_count = append_input_images(
                 gt_image_paths, img_extract_path, self.colmap_path,
+                resize_to_colmap=self.args.use_resize_drop,
             )
             if self.save_necessary_only:
                 expected_count = self.max_frames + len(gt_image_paths)

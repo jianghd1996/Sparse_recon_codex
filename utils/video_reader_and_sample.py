@@ -486,8 +486,8 @@ def seg_index_sample(gen_index, colmap_path, num_frames=80, video_length=81):
     return segment_index
 
 
-def append_input_images(input_paths, image_dir, colmap_path):
-    """Copy true inputs under their DA3 COLMAP names; return total image count."""
+def append_input_images(input_paths, image_dir, colmap_path, resize_to_colmap=False):
+    """Save true inputs at their COLMAP size when requested; never modify sources."""
     import shutil
     from pathlib import Path
     from Reconstruction.src.utils.colmap_loader import read_colmap_model
@@ -506,11 +506,26 @@ def append_input_images(input_paths, image_dir, colmap_path):
             raise ValueError(f"Missing input pose {name}; rerun DA3 with the updated code")
         camera = cameras[by_name[name].camera_id]
         with Image.open(source) as image:
-            if image.size != (camera.width, camera.height):
+            if not resize_to_colmap and image.size != (camera.width, camera.height):
                 raise ValueError(f"Input dimensions do not match COLMAP: {source}")
     image_dir.mkdir(parents=True, exist_ok=True)
     for source, name in sources:
-        shutil.copy2(source, image_dir / name)
+        camera = cameras[by_name[name].camera_id]
+        target_size = (camera.width, camera.height)
+        with Image.open(source) as image:
+            needs_resize = resize_to_colmap and image.size != target_size
+        if needs_resize:
+            # Resize only the few true inputs while exporting reconstruction images.
+            import cv2
+            image = cv2.imread(str(source), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f"Cannot read input image: {source}")
+            interpolation = cv2.INTER_AREA if target_size[0] * target_size[1] < image.shape[1] * image.shape[0] else cv2.INTER_LINEAR
+            image = cv2.resize(image, target_size, interpolation=interpolation)
+            if not cv2.imwrite(str(image_dir / name), image):
+                raise RuntimeError(f"Cannot save input image: {image_dir / name}")
+        else:
+            shutil.copy2(source, image_dir / name)
     names = {
         path.name for path in image_dir.iterdir()
         if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}

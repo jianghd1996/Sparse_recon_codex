@@ -239,7 +239,7 @@ def create_pixel_coordinate_grid(num_frames, height, width):
     return points_xyf
 
 
-def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_num, crop_ratio):
+def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_num, crop_ratio, export_size=None):
     processed_images = prediction.processed_images # np.array
     points_3d_conf = prediction.conf # np.array
     extrinsics = prediction.extrinsics # np.array
@@ -274,10 +274,13 @@ def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_
     num_frames, height, width, _ = plys.shape
 
     default_intrinsic = intrinsics
-    # convert the intrinsic to the original size
-    scale = ori_resolution[0] / width
-    ori_intrinsic = default_intrinsic * scale
-    ori_intrinsic[:, 2, 2] = 1
+    # Change only export pixel coordinates, leaving inference / rendering intact.
+    export_size = ori_resolution if export_size is None else tuple(map(int, export_size))
+    if len(export_size) != 2 or min(export_size) <= 0:
+        raise ValueError(f"Invalid COLMAP export size: {export_size}")
+    ori_intrinsic = default_intrinsic.copy()
+    ori_intrinsic[:, 0, :] *= export_size[0] / width
+    ori_intrinsic[:, 1, :] *= export_size[1] / height
 
     extrinsic_cp = extrinsics
     intrinsic_cp = np.zeros((num_frames, 3, 3))
@@ -318,7 +321,7 @@ def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_
 
     # logger.info("Converting to COLMAP format")
     reconstruction = batch_np_matrix_to_pycolmap_wo_track(points_3d, points_xyf, points_rgb, extr, intr,
-                                                          (ori_resolution[0], ori_resolution[1]), image_names, use_new_view=True,\
+                                                          export_size, image_names, use_new_view=True,\
                                                            shared_camera=False, camera_type="PINHOLE")
 
     # logger.info(f"Saving reconstruction to {colmap_path}")
@@ -374,7 +377,8 @@ class run_DA3(object):
         logger.info(f"Forward and Rendering DONE. Time: {end_time - start_time} seconds")
 
         start_time = time.time()
-        save_sparserecon(prediction, render_result, images, colmap_path, args.view_num, args.crop_ratio)
+        save_sparserecon(prediction, render_result, images, colmap_path, args.view_num, args.crop_ratio,
+                         export_size=getattr(args, "export_size", None))
         end_time = time.time()
         logger.info(f"Saving colmap info DONE. Time: {end_time - start_time} seconds")
 

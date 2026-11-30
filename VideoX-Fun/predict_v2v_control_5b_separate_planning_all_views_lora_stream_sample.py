@@ -664,7 +664,7 @@ class Wan_5b(object):
                             images_path=os.path.join(save_path, "image"),
                             index=segment_id,
                             save_image_ids=save_img_ids,
-                            resize=args.img_size,
+                            resize=getattr(args, "save_img_size", args.img_size),
                             frames_per_segment=video_length,
                             rescale=False,
                             n_rows=6,
