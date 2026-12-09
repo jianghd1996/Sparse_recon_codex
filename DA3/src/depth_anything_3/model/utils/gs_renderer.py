@@ -410,7 +410,14 @@ def run_renderer_in_chunk_w_trj_mode(
             extrinsic_cp = np.concatenate((extrinsic_cp, extrinsic_left, extrinsic_right), 0)
             intrinsics = np.repeat(intrinsics, 3, axis=0)
 
-        tgt_extrinsic, tgt_intr, gen_index = render_sparse_view_gen(extrinsic_cp=extrinsic_cp, intrinsic_cp=intrinsics, crop_ratio=crop_ratio, view_num=view_num, extra_view=extra_view)
+        # Small world-space sample supplies scale for the local lens wobbles.
+        means = gaussians.means.reshape(-1, 3)
+        stride = max(1, (len(means) + 4095) // 4096)
+        scene_points = means[::stride][:4096].detach().float().cpu().numpy()
+        tgt_extrinsic, tgt_intr, gen_index = render_sparse_view_gen(
+            extrinsic_cp=extrinsic_cp, intrinsic_cp=intrinsics, crop_ratio=crop_ratio,
+            view_num=view_num, extra_view=extra_view, scene_points=scene_points,
+        )
 
         tgt_c2w = affine_inverse(as_homogeneous(tgt_extrinsic))
 

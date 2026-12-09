@@ -363,6 +363,8 @@ class run_DA3(object):
         extra_view = args.extra_view
 
         images = sorted(str(f) for f in Path(img_path).iterdir() if f.suffix.lower() in {".png", ".jpg", ".jpeg"})
+        from depth_anything_3.utils.named_lens_trajectories import validate_lens_names
+        validate_lens_names(images)
 
         start_time = time.time()
         self.model.to(device=self.device)

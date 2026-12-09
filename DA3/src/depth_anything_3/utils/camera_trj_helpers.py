@@ -863,33 +863,18 @@ def interpolate_intrinsics_sparse_view_bk(matrices, m):
     return interpolated
 
 
-def render_sparse_view_gen(extrinsic_cp, intrinsic_cp, view_num, crop_ratio=1, extra_view=False):
-    cam_grid = Camera_grid(extrinsic_cp, enhance=crop_ratio!=1, extra=extra_view)
-    # extrinsic_render, gen_index = cam_grid.get_trajectory_sequence(args.view_num)
-    '''
-    for i in range(3):
-        extrinsic_render, gen_index = cam_grid.get_trajectory_sequence(view_num)
-        # extrinsic_render = extrinsic_render.astype(np.float32)
-        cam_grid = Camera_grid(extrinsic_render)
-        cam_grid = Camera_grid(extrinsic_cp, cam_grid.center, cam_grid.pred_rot)
-    '''
-    extrinsic_render, gen_index = cam_grid.get_trajectory_sequence(view_num)
-    gen_index, enhance = gen_index
-    intrinsic_render = interpolate_intrinsics_sparse_view(intrinsic_cp, gen_index[:-1], view_num)
+def render_sparse_view_gen(extrinsic_cp, intrinsic_cp, view_num, crop_ratio=1, extra_view=False, scene_points=None):
+    # This branch uses five named lens paths; crop / extrapolation paths are disabled.
+    from depth_anything_3.utils.named_lens_trajectories import plan_three_lens_trajectories
 
-    for i in range(len(enhance)):
-        if enhance[i] == 1:
-            st = i * view_num
-            ed = (i+1) * view_num
-            for k in range(st, ed):
-                intrinsic_render[k][0][0] /= crop_ratio
-                intrinsic_render[k][1][1] /= crop_ratio
-    # intrinsic_render = interpolate_intrinsics_sparse_view(intrinsic_cp, len(extrinsic_render))
-
-    extrinsic_render = torch.tensor(extrinsic_render).unsqueeze(0)
-    intrinsic_render = torch.tensor(intrinsic_render).unsqueeze(0)
-    
-    return extrinsic_render, intrinsic_render, (gen_index, enhance)
+    extrinsic_render, intrinsic_render, gen_index = plan_three_lens_trajectories(
+        extrinsic_cp, intrinsic_cp, view_num, scene_points
+    )
+    return (
+        torch.from_numpy(extrinsic_render).unsqueeze(0),
+        torch.from_numpy(intrinsic_render).unsqueeze(0),
+        gen_index,
+    )
 
 
 @torch.no_grad()
