@@ -213,12 +213,18 @@ def export_to_gs_video(
         intrinsics_render = render_infos['intrinsics_render'][0].cpu().numpy()
         extrinsics_render = render_infos['extrinsics_render'][0].cpu().numpy()
         frames = (color[0].clamp(0, 1) * 255).byte().permute(0, 2, 3, 1).cpu().numpy()
-        return RenderResult(
+        result = RenderResult(
             gen_index=gen_index,
             intrinsics=intrinsics_render,
             extrinsics=extrinsics_render,
             rendered_images=frames,
         )
+        # Alpha/depth filtering is computed during the same Gaussian rasterization.
+        # Single-channel uint8 keeps the RGB/mask order and avoids float RGB masks.
+        result.rendered_masks = (alphas[0, ..., 0].cpu().numpy() * 255).astype(np.uint8)
+        if result.rendered_masks.shape != frames.shape[:3]:
+            raise ValueError("Rendered RGB and coverage masks are not aligned")
+        return result
 
     # save as video
     ffmpeg_params = [
@@ -243,7 +249,7 @@ def export_to_gs_video(
             (video_i.clamp(0, 1) * 255).byte().permute(0, 2, 3, 1).cpu().numpy()
         )  # T x H x W x C, uint8, numpy()
 
-        mask_i = alphas[idx]
+        mask_i = alphas[idx].expand(-1, -1, -1, 3)
         frames_mask = list(
             (mask_i.clamp(0, 1) * 255).byte().cpu().numpy()
         )  # T x H x W x C, uint8, numpy()

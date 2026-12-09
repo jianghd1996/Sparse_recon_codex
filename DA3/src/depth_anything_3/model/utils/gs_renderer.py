@@ -167,7 +167,7 @@ def render_3dgs(
         all_radii.extend(radii)
         all_alphas.extend(render_alphas)
 
-    return torch.stack(all_images), torch.stack(all_depths), torch.stack(all_alphas).repeat(1, 1, 1, 3)
+    return torch.stack(all_images), torch.stack(all_depths), torch.stack(all_alphas)
 
 
 def get_left_right_extrinsics(extrinsic_cp, gaussians_means, degree_x):
@@ -464,22 +464,17 @@ def run_renderer_in_chunk_w_trj_mode(
     filter_mask = all_alphas[..., 0] < 0.999
     depth_threshold = torch.quantile(all_depths.view(all_depths.shape[0], all_depths.shape[1], -1), 0.7, dim=-1).unsqueeze(-1).unsqueeze(-1).repeat(1, 1, all_depths.shape[-2], all_depths.shape[-1])
     depth_mask = all_depths > depth_threshold
-    filter_mask = filter_mask & depth_mask
+    # Zero-alpha holes are missing even if the rasterizer reports depth=0.
+    # Retain the existing low-alpha / far-depth rejection for partial coverage.
+    filter_mask = (all_alphas[..., 0] <= 1e-6) | (filter_mask & depth_mask)
 
     # filter as 0 or 1
     all_alphas[filter_mask] = 0
     all_alphas[~filter_mask] = 1
 
-    kernel_size = 7
-    padding = kernel_size // 2
-    
-    # 定义 min_pool2d（通过负数转换）
-    all_alphas = all_alphas.squeeze().permute(0, 3, 1, 2)
-    def min_pool2d(x):
-        return -torch.nn.functional.max_pool2d(-x, kernel_size, stride=1, padding=padding)
-
-    all_alphas = all_alphas.permute(0, 2, 3, 1) > 0.5 
-    all_alphas = all_alphas.to(torch.uint8).unsqueeze(0)
+    # Keep [B,V,H,W,1], including single-view chunks. RGB copies waste memory,
+    # and squeeze() used to drop the view dimension when only one frame remained.
+    all_alphas = (all_alphas[..., :1] > 0.5).to(torch.uint8)
 
     if trj_mode == "sparse_view":
         return all_colors, all_depths, gen_index, render_infos, all_alphas

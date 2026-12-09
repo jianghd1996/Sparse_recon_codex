@@ -161,19 +161,18 @@ class SparseRecon:
                 "prompt_embed_path": self.prompt_embed_path
             }
             params_B = {
-                "module_name": "VideoX-Fun.predict_v2v_control_5b_separate_planning_all_views_lora_stream_sample",
+                "module_name": "VideoX-Fun.predict_v2v_control_mask",
                 "offload_model": getattr(self.args, "video_offload", False),
                 "offload_vae": getattr(self.args, "video_vae_offload", True),
                 "video_batch_size": getattr(self.args, "video_batch_size", 1),
                 "class_name": "Wan_5b",
                 "config_path": os.path.join(cur_py_path, "VideoX-Fun/config/wan2.2/wan_civitai_5b.yaml"),
                 "model_name": os.path.join(cur_py_path, "Cloud_Models/Wan2.2-Fun-5B-Control/"),
-                "transformer_path": [os.path.join(cur_py_path, "Cloud_Models/transformer_w_skybox_sla/transformer_lora_merge_weight_sla_quant.pt")],
-                "lora_path": None,
+                "transformer_path": None,
+                "lora_path": os.path.join(cur_py_path, "Cloud_Models/lora_ckpts/mask-cnn-6500.safetensors"),
+                "lora_weight": getattr(self.args, "video_lora_weight", 1.0),
+                "lora_alpha": getattr(self.args, "video_lora_alpha", 32),
                 "num_inference_steps": self.args.gen_vid_infer_step,
-                "use_vae": getattr(self.args, "use_vae", False),
-                "vae_path": os.path.join(cur_py_path, "Cloud_Models/transformer_w_skybox_sla/MG-LightVAE.pth"),
-                "sla_topk": getattr(self.args, "sla_topk", 0.5),
                 "video_length": self.args.view_num,
             }
             # pool_B 正常使用全部卡
@@ -336,6 +335,11 @@ class SparseRecon:
 
         gen_index = render_result.gen_index[0][:-1]
         frames = render_result.rendered_images
+        masks = getattr(render_result, "rendered_masks", None)
+        if masks is None or masks.shape != frames.shape[:3]:
+            raise ValueError("Missing or misaligned rendered coverage masks; rerun DA3")
+        input_control_mask = torch.from_numpy(masks).unsqueeze(0).unsqueeze(0)
+        input_control_mask = input_control_mask.contiguous().share_memory_()
  
         input_video, _, _, _ = get_video_to_video_latent_with_imgsize(frames, img_size=self.img_size, fps=self.args.gen_vid_fps, ref_image=None)
         input_video = input_video.detach().cpu().contiguous().share_memory_()
@@ -365,6 +369,7 @@ class SparseRecon:
             "img_size": self.img_size,
             "save_img_size": self.reconstruction_size,
             "input_video": input_video,
+            "input_control_mask": input_control_mask,
             "save_img_ids": segment_index,
             "save_video": self.debug,
             "prompt_embed_path": self.prompt_embed_path,
@@ -646,6 +651,20 @@ class SparseRecon:
                 if os.path.getsize(debug_video_path) == 0:
                     raise RuntimeError(f"DA3 debug video is empty: {debug_video_path}")
                 logger.info(f"Saved DA3 debug video: {debug_video_path}")
+                mask_path = os.path.join(self.gs_render_path, "gs_render_mask.mp4")
+                writer = cv2.VideoWriter(
+                    mask_path, cv2.VideoWriter_fourcc(*"mp4v"),
+                    self.args.gen_vid_fps, (width, height),
+                )
+                if not writer.isOpened():
+                    writer.release()
+                    raise RuntimeError(f"Cannot open DA3 mask video: {mask_path}")
+                try:
+                    for mask in render_result.rendered_masks:
+                        writer.write(cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR))
+                finally:
+                    writer.release()
+                logger.info(f"Saved DA3 coverage mask video: {mask_path}")
             gen_index, enhance = render_result.gen_index
             logger.info(f"gen_index: {gen_index}")
 

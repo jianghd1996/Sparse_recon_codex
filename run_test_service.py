@@ -22,13 +22,15 @@ import time
         livephoto_model_offload: bool  是否将 LivePhoto T5 和 DiT 卸载到 CPU
         livephoto_vae_offload: bool    是否在单次生成内将 VAE 卸载到 CPU
     run_gen_video: bool             是否进行视频生成
+        video_lora_weight: float       CNN 参数原样加载，LoRA 默认权重 1.0
+        video_lora_alpha: float        PEFT 权重缺省 alpha，训练配置为 32（rank=64）
         video_offload: bool            多图 Wan 推理启用 CPU offload，默认关闭
         video_vae_offload: bool        多图 VAE 搬到 CPU，video_offload 开启时强制卸载
         video_warmup: bool             是否启用多图视频预热，默认开启
         video_warmup_sizes: list       多图预热尺寸列表，顺序为 [高, 宽]，空列表关闭
         gen_vid_fps: int                视频生成保存fps
     run_3dgs_iter: bool             是否稠密重建
-    debug: bool                     额外保存 DA3 渲染视频和 gen_video 各段视频
+    debug: bool                     额外保存 DA3 RGB/mask 渲染视频和 gen_video 各段视频
 '''
 
 if __name__ == "__main__":
@@ -48,7 +50,7 @@ if __name__ == "__main__":
                 
                 "run_gen_video":true,
                     "view_num":81,
-                    "gen_vid_infer_step":6,
+                    "gen_vid_infer_step":8,
                     "gen_vid_fps":30,
                     "video_offload":true,
                     "video_vae_offload":true,
