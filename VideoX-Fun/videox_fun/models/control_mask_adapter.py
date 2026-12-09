@@ -75,7 +75,7 @@ def pack_control_mask(mask, latent):
 
 
 def install_control_mask_adapter(transformer):
-    """Replace the legacy inpaint-mask slot with the trained coverage-mask slot."""
+    """Fuse coverage into control features while preserving the GT-mask slot."""
     if getattr(transformer, "_control_mask_installed", False):
         return
     channels = transformer.out_dim
@@ -101,10 +101,16 @@ def install_control_mask_adapter(transformer):
         if cache is None or cache[0] != key:
             self._control_mask_cache = (key, pack_control_mask(mask_video, control))
         packed = self._control_mask_cache[1]
-        # Do not append both packed masks: that would create 152 input channels.
-        if not has_native_adapter:
+        # Coverage belongs only to the CNN. The original four GT-availability
+        # channels and 48 GT-condition channels must remain unchanged.
+        gt_condition = y[:, channels:]
+        if has_native_adapter:
+            # Fixed upstream forward consumes control48 + coverage4 + GT-mask4
+            # + GT48 (104), then removes coverage4 before patch embedding.
+            kwargs["y"] = torch.cat([control, packed, gt_condition], dim=1)
+        else:
             control = self.control_mask_adapter(torch.cat([control, packed], dim=1))
-        kwargs["y"] = torch.cat([control, packed, y[:, channels + 4:]], dim=1)
+            kwargs["y"] = torch.cat([control, gt_condition], dim=1)
         return original_forward(*args, **kwargs)
 
     transformer.forward = types.MethodType(forward_with_control_mask, transformer)

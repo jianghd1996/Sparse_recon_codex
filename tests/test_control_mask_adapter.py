@@ -50,13 +50,13 @@ class MaskContractTests(unittest.TestCase):
         self.assertFalse(any(p.requires_grad for p in model.control_mask_adapter.parameters()))
         model._control_mask_video = torch.ones(1, 1, 9, 4, 4)
         y = torch.randn(1, 100, 3, 2, 2)
-        y[:, 48:52] = 0  # Legacy endpoint mask must not replace the coverage mask.
+        y[:, 48:52] = 0  # GT availability intentionally differs from coverage.
         packed = module.pack_control_mask(model._control_mask_video, y[:, :48])
         expected = model.control_mask_adapter(torch.cat([y[:, :48], packed], dim=1))
         out = model(x=torch.zeros(1, 48, 3, 2, 2), y=y)
         self.assertEqual(out.shape[1] + 48, 148)
         torch.testing.assert_close(out[:, :48], expected)
-        torch.testing.assert_close(out[:, 48:52], packed)
+        torch.testing.assert_close(out[:, 48:52], y[:, 48:52])
         torch.testing.assert_close(out[:, 52:], y[:, 52:])
         # The same context is reused within a clip, never a full-image GPU mask.
         cache = model._control_mask_cache
@@ -97,8 +97,10 @@ class MaskContractTests(unittest.TestCase):
                 super().__init__()
                 self.control_mask_adapter = module.ControlMaskAdapter()
             def forward(self, *, x, y):
+                # Match corrected upstream: coverage is consumed before embedding.
+                assert y.shape[1] == 104
                 encoded = self.control_mask_adapter(y[:, :52])
-                return torch.cat([encoded, y[:, 48:]], dim=1)
+                return torch.cat([encoded, y[:, 52:]], dim=1)
         model = Native()
         module.install_control_mask_adapter(model)
         model._control_mask_video = torch.ones(1, 1, 5, 4, 4)
@@ -107,6 +109,29 @@ class MaskContractTests(unittest.TestCase):
         expected = model.control_mask_adapter(torch.cat([y[:, :48], packed], dim=1))
         out = model(x=torch.zeros(1, 48, 2, 2, 2), y=y)
         torch.testing.assert_close(out[:, :48], expected)
+        self.assertEqual(out.shape[1], 100)
+        torch.testing.assert_close(out[:, 48:], y[:, 48:])
+
+    def test_coverage_and_gt_availability_are_independent(self):
+        model = Backbone()
+        module.install_control_mask_adapter(model)
+        latent = torch.zeros(1, 48, 3, 2, 2)
+        y = torch.randn(1, 100, 3, 2, 2)
+        y[:, 48:52] = torch.arange(4.).reshape(1, 4, 1, 1, 1) / 3
+        model._control_mask_video = torch.zeros(1, 1, 9, 4, 4)
+        unknown = model(x=latent, y=y)
+        model._control_mask_video = torch.ones(1, 1, 9, 4, 4)
+        model._control_mask_cache = None
+        known = model(x=latent, y=y)
+        # Different geometry coverage changes CNN features, never the GT mask.
+        self.assertFalse(torch.allclose(known[:, :48], unknown[:, :48]))
+        torch.testing.assert_close(known[:, 48:], y[:, 48:])
+        torch.testing.assert_close(unknown[:, 48:], y[:, 48:])
+        other_gt = y.clone()
+        other_gt[:, 48:52] = 1 - other_gt[:, 48:52]
+        changed_gt = model(x=latent, y=other_gt)
+        torch.testing.assert_close(changed_gt[:, :48], known[:, :48])
+        torch.testing.assert_close(changed_gt[:, 48:], other_gt[:, 48:])
 
     def test_bad_conditions_fail_early(self):
         latent = torch.zeros(1, 48, 3, 2, 2)
