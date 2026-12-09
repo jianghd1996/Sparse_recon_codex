@@ -20,8 +20,10 @@ use the exact input poses and intrinsics. Existing video conditioning uses the
 corresponding inputs at both ends and the endpoint input as the reference image.
 Each wobble keeps its lens intrinsics constant and faces a local point in front
 of that camera. Motion tapers smoothly at the endpoints. Angular caps are
-3 degrees horizontally and 2 degrees vertically, reduced further for narrow
-fields of view. The actual peak motion is smaller because of the smooth envelope.
+6 degrees horizontally and 4 degrees vertically, reduced further for narrow
+fields of view (normalized image-motion limits: 0.12 horizontal / 0.08 vertical).
+Both angular and image-motion limits are approximately twice the initial version.
+The actual peak motion is smaller because of the smooth envelope.
 
 The local focus distance comes from a deterministic sample of up to 4096
 Gaussian world positions, preferring the central image region. Coincident

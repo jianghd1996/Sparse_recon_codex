@@ -11,8 +11,8 @@ from scipy.spatial.transform import Rotation, Slerp
 
 
 INPUT_NAMES = ("close.jpg", "long.jpg", "mid.jpg")  # DA3's existing sorted order.
-WOBBLE_YAW_DEG = 3.0
-WOBBLE_PITCH_DEG = 2.0
+WOBBLE_YAW_DEG = 6.0
+WOBBLE_PITCH_DEG = 4.0
 
 
 def validate_lens_names(image_names):
@@ -60,8 +60,8 @@ def _closed_wobble(extrinsic, intrinsic, points, count):
     origin = _camera_center(extrinsic)
     focus = origin + distance * c2w_rotation[:, 2]
     # Cap apparent motion for narrow-FOV telephoto images as well as in degrees.
-    ax = min(np.deg2rad(WOBBLE_YAW_DEG), np.arctan(0.06 / intrinsic[0, 0]))
-    ay = min(np.deg2rad(WOBBLE_PITCH_DEG), np.arctan(0.04 / intrinsic[1, 1]))
+    ax = min(np.deg2rad(WOBBLE_YAW_DEG), np.arctan(0.12 / intrinsic[0, 0]))
+    ay = min(np.deg2rad(WOBBLE_PITCH_DEG), np.arctan(0.08 / intrinsic[1, 1]))
     times = np.linspace(0.0, 1.0, count)
     envelope = np.sin(np.pi * times) ** 2
     dx = distance * np.tan(ax) * np.sin(2 * np.pi * times) * envelope
