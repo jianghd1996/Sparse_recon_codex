@@ -1,5 +1,9 @@
 # Three-lens trajectory experiment
 
+Current geometry path: **long.jpg-only DA3 geometry plus mid/close projected
+texture fusion**. See [long-geometry-texture-fusion.md](long-geometry-texture-fusion.md)
+for matching assumptions, diagnostics and tuning constants.
+
 Branch: `experiment/three-lens-trajectories`, based on
 `experiment/video-dit-batch2` at `c37eeb927e33be064d767b5099c3ea9c6b526272`.
 
@@ -33,13 +37,15 @@ estimated poses coincide.
 
 This experimental planner deliberately replaces the old upper/lower,
 extrapolation and crop trajectory generation, even if the existing run options
-enable those paths. It always returns exactly five segments. Input preprocessing,
-models, rendering, sampling and reconstruction settings remain as on the base
-branch. In particular, it retains the existing position-based reconstruction
-sampler; this change does not add focal-length-aware sampling.
+enable those paths. It always returns exactly five segments. The current geometry source and
+texture-fusion path are described in the linked document above. Video-generation
+and reconstruction settings retain their base-branch behavior. In particular,
+the existing position-based reconstruction sampler is unchanged; this change
+does not add focal-length-aware sampling.
 
 CPU geometry / export compatibility checks:
 
 ```bash
 python -m unittest discover -s tests -p test_named_lens_trajectories.py
 ```
+

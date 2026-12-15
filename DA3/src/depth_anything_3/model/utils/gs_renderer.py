@@ -94,11 +94,10 @@ def render_3dgs(
 
     h, w = image_shape
 
-    fov_x, fov_y = get_fov(intrinsics).unbind(dim=-1)
-    tan_fov_x = (0.5 * fov_x).tan()
-    tan_fov_y = (0.5 * fov_y).tan()
-    focal_length_x = w / (2 * tan_fov_x)
-    focal_length_y = h / (2 * tan_fov_y)
+    # Use calibrated fx/fy directly: an off-center principal point makes
+    # focal recovery from the total left-to-right FOV incorrect.
+    focal_length_x = intrinsics[..., 0, 0] * w
+    focal_length_y = intrinsics[..., 1, 1] * h
 
     view_matrix = extrinsics.float()
 
@@ -128,6 +127,10 @@ def render_3dgs(
         ).to(gaussian_means)
         K[:, 0, 0] = focal_length_x.reshape(batch_scene, num_view)[i]
         K[:, 1, 1] = focal_length_y.reshape(batch_scene, num_view)[i]
+        # Cross-lens image registration can produce off-center principal points.
+        camera_ks = intrinsics.reshape(batch_scene, num_view, 3, 3)[i]
+        K[:, 0, 2] = camera_ks[:, 0, 2] * w
+        K[:, 1, 2] = camera_ks[:, 1, 2] * h
 
         i_means = index_i_gs_attr(gaussian_means, i)  # [N, 3]
         i_scales = index_i_gs_attr(gaussian_scales, i)
@@ -611,3 +614,4 @@ def get_left_right_extrinsics_v2(
         extrinsic_right = extrinsic_right.cpu().numpy()
 
     return extrinsic_left, extrinsic_right
+

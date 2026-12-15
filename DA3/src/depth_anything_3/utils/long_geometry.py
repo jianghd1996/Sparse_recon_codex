@@ -1,0 +1,239 @@
+"""One long.jpg geometry, three same-optical-center cameras and fused texture.
+
+Tunable experiment constants live here; no learned matcher or extra model needed.
+Camera / homography coordinates below are full-resolution image pixel coordinates.
+"""
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+from scipy.linalg import rq
+
+MATCH_MAX_SIDE = 1600
+SIFT_FEATURES = 12000
+RATIO_TEST = 0.75
+RANSAC_PIXELS = 3.0  # measured in the resized target matching image
+MIN_INLIERS = 20
+MIN_INLIER_RATIO = 0.35
+MAX_MEDIAN_ERROR = 4.0  # same resized-target coordinates
+MAX_SKEW_RATIO = 0.02
+FEATHER_FRACTION = 0.08
+CHUNK_SIZE = 131072
+SH_C0 = 0.28209479177387814
+
+
+def load_rgb(path):
+    # Match DA3's PIL pixel orientation / ICC handling: upstream handles preprocessing.
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB"))
+
+
+def resize_intrinsics(intrinsic, source_hw, target_hw):
+    k = np.asarray(intrinsic, dtype=np.float64).copy()
+    k[0] *= target_hw[1] / source_hw[1]
+    k[1] *= target_hw[0] / source_hw[0]
+    return k
+
+
+def project(points, extrinsic, intrinsic):
+    camera = points @ extrinsic[:3, :3].T + extrinsic[:3, 3]
+    pixels = camera @ intrinsic.T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        uv = pixels[:, :2] / pixels[:, 2:3]
+    return uv, camera[:, 2]
+
+
+def decompose_same_center(homography, base_intrinsic):
+    """H = K_target R_relative inv(K_long), with zero-skew pinhole output."""
+    matrix = np.asarray(homography, dtype=np.float64) @ base_intrinsic
+    if not np.isfinite(matrix).all() or abs(np.linalg.det(matrix)) < 1e-12:
+        raise ValueError("Singular / non-finite lens homography")
+    if np.linalg.det(matrix) < 0:
+        matrix = -matrix
+    k, rotation = rq(matrix)
+    signs = np.diag(np.where(np.diag(k) < 0, -1.0, 1.0))
+    k, rotation = k @ signs, signs @ rotation
+    k /= k[2, 2]
+    if np.linalg.det(rotation) < 0 or min(k[0, 0], k[1, 1]) <= 0:
+        raise ValueError("Invalid same-center camera decomposition")
+    if abs(k[0, 1]) / min(k[0, 0], k[1, 1]) > MAX_SKEW_RATIO:
+        raise ValueError("Large fitted skew: check matching, distortion or same-center assumption")
+    # COLMAP PINHOLE and the renderer use fx, fy, cx, cy.
+    k[0, 1] = 0
+    return k, rotation
+
+
+def _matching_image(rgb):
+    h, w = rgb.shape[:2]
+    scale = min(1.0, MATCH_MAX_SIDE / max(h, w))
+    size = (max(1, round(w * scale)), max(1, round(h * scale)))
+    small = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY), np.diag([size[0] / w, size[1] / h, 1.0])
+
+
+def match_lens(base_rgb, target_rgb, base_intrinsic):
+    """Mutual SIFT + RANSAC; reject failure instead of inventing camera parameters."""
+    source, source_scale = _matching_image(base_rgb)
+    target, target_scale = _matching_image(target_rgb)
+    if not hasattr(cv2, "SIFT_create"):
+        raise RuntimeError("This experiment needs an OpenCV build with SIFT_create")
+    sift = cv2.SIFT_create(nfeatures=SIFT_FEATURES)
+    kp0, desc0 = sift.detectAndCompute(source, None)
+    kp1, desc1 = sift.detectAndCompute(target, None)
+    if desc0 is None or desc1 is None:
+        raise ValueError("No SIFT descriptors found for lens alignment")
+    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    def ratio_pairs(a, b):
+        return {(m.queryIdx, m.trainIdx) for pair in matcher.knnMatch(a, b, k=2)
+                if len(pair) == 2 for m, n in [pair] if m.distance < RATIO_TEST * n.distance}
+    pairs = sorted(ratio_pairs(desc0, desc1) &
+                   {(b, a) for a, b in ratio_pairs(desc1, desc0)})
+    if len(pairs) < MIN_INLIERS:
+        raise ValueError(f"Only {len(pairs)} mutual SIFT matches; need {MIN_INLIERS}")
+    p0 = np.float64([kp0[a].pt for a, _ in pairs])
+    p1 = np.float64([kp1[b].pt for _, b in pairs])
+    cv2.setRNGSeed(43)
+    h_small, mask = cv2.findHomography(p0, p1, cv2.RANSAC, RANSAC_PIXELS,
+                                     maxIters=10000, confidence=0.999)
+    if h_small is None or mask is None:
+        raise ValueError("Lens homography estimation failed")
+    inlier = mask.ravel().astype(bool)
+    if inlier.sum() < MIN_INLIERS or inlier.mean() < MIN_INLIER_RATIO:
+        raise ValueError(f"Unreliable homography: {inlier.sum()}/{len(pairs)} inliers")
+    # Require matches to cover area, rather than a tiny collinear patch.
+    hull_area = cv2.contourArea(cv2.convexHull(p1[inlier].astype(np.float32)))
+    if hull_area < 0.01 * target.size:
+        raise ValueError("Lens matches cover less than 1% of target image")
+    homography = np.linalg.inv(target_scale) @ h_small @ source_scale
+    k, rotation = decompose_same_center(homography, base_intrinsic)
+    fitted = target_scale @ k @ rotation @ np.linalg.inv(base_intrinsic) @ np.linalg.inv(source_scale)
+    projected = cv2.perspectiveTransform(p0[:, None], fitted)[:, 0]
+    error = np.linalg.norm(projected - p1, axis=1)
+    median = float(np.median(error[inlier]))
+    if not np.isfinite(median) or median > MAX_MEDIAN_ERROR:
+        raise ValueError(f"Same-center pinhole fit error {median:.2f}px; inspect lens alignment")
+    return k, rotation, dict(matches=len(pairs), inliers=int(inlier.sum()),
+                             median_error_px=median, homography=homography.tolist(),
+                             intrinsic=k.tolist(), relative_rotation=rotation.tolist())
+
+
+def _sample(rgb, uv):
+    # Bilinear CPU sampling in bounded chunks, retaining full-resolution texture.
+    x = np.clip(uv[:, 0], 0, rgb.shape[1] - 1)
+    y = np.clip(uv[:, 1], 0, rgb.shape[0] - 1)
+    x0, y0 = x.astype(np.int64), y.astype(np.int64)
+    x1, y1 = np.minimum(x0 + 1, rgb.shape[1] - 1), np.minimum(y0 + 1, rgb.shape[0] - 1)
+    ax, ay = (x - x0)[:, None], (y - y0)[:, None]
+    return ((1-ax)*(1-ay)*rgb[y0, x0] + ax*(1-ay)*rgb[y0, x1]
+            + (1-ax)*ay*rgb[y1, x0] + ax*ay*rgb[y1, x1]) / 255.0
+
+
+def fuse_colors(points, images, extrinsics, intrinsics):
+    """Visible shared-center rays: use highest pixel density, feather at borders.
+
+    No new points / geometry. Back-facing and out-of-frame points are never sampled.
+    The long reference z-buffer rejects occluded points on the same reference ray.
+    """
+    names = list(images)
+    base = names.index("long.jpg")
+    density = np.sqrt(intrinsics[:, 0, 0] * intrinsics[:, 1, 1])
+    order = [base] + [i for i in np.argsort(density) if i != base and density[i] > density[base]]
+    result = np.zeros((len(points), 3), dtype=np.float32)
+    covered = np.zeros(len(points), dtype=bool)
+    counts = {name: 0 for name in names}
+    base_uv, base_z = project(points, extrinsics[base], intrinsics[base])
+    bh, bw = images["long.jpg"].shape[:2]
+    valid = (np.isfinite(base_uv).all(1) & (base_z > 1e-6) &
+             (base_uv[:, 0] >= 0) & (base_uv[:, 0] < bw) &
+             (base_uv[:, 1] >= 0) & (base_uv[:, 1] < bh))
+    ids = np.flatnonzero(valid)
+    bins = base_uv[ids].astype(np.int64)
+    bins = bins[:, 1] * bw + bins[:, 0]
+    nearest = np.full(bh * bw, np.inf, dtype=np.float32)
+    np.minimum.at(nearest, bins, base_z[ids])
+    visible = np.zeros(len(points), dtype=bool)
+    visible[ids] = base_z[ids] <= nearest[bins] * 1.05
+    for start in range(0, len(points), CHUNK_SIZE):
+        stop = min(start + CHUNK_SIZE, len(points))
+        chunk = points[start:stop]
+        for i in order:
+            rgb = images[names[i]]
+            h, w = rgb.shape[:2]
+            uv, z = project(chunk, extrinsics[i], intrinsics[i])
+            good = (visible[start:stop] & np.isfinite(uv).all(1) & (z > 1e-6) &
+                    (uv[:, 0] >= 0) & (uv[:, 0] <= w-1) &
+                    (uv[:, 1] >= 0) & (uv[:, 1] <= h-1))
+            local = np.flatnonzero(good)
+            if not len(local):
+                continue
+            samples = _sample(rgb, uv[local])
+            if i == base:
+                weight = np.ones(len(local))
+            else:
+                border = np.minimum.reduce([uv[local, 0], w-1-uv[local, 0],
+                                            uv[local, 1], h-1-uv[local, 1]])
+                weight = np.clip(border / max(1, FEATHER_FRACTION * min(h, w)), 0, 1)
+                weight = weight * weight * (3 - 2 * weight)
+            global_ids = start + local
+            result[global_ids] = ((1-weight[:, None])*result[global_ids] + weight[:, None]*samples)
+            covered[global_ids] |= weight > 0
+            counts[names[i]] += int((weight > 0).sum())
+    return result, covered, counts
+
+
+def prepare_long_geometry(prediction, image_paths, export_dir):
+    """Return three cameras in prediction coordinates; preserve one-view geometry."""
+    paths = {Path(p).name: p for p in image_paths}
+    names = sorted(paths)
+    images = {name: load_rgb(paths[name]) for name in names}
+    if prediction.depth.shape[0] != 1 or prediction.extrinsics.shape[0] != 1:
+        raise ValueError("Expected DA3 inference on long.jpg only")
+    base_hw = images["long.jpg"].shape[:2]
+    pred_hw = prediction.depth.shape[-2:]
+    base_k = resize_intrinsics(prediction.intrinsics[0], pred_hw, base_hw)
+    base_e = np.asarray(prediction.extrinsics[0])[:3, :4].copy()
+    cameras, intrinsics, diagnostics = [], [], {}
+    for name in names:
+        if name == "long.jpg":
+            k, rotation = base_k.copy(), np.eye(3)
+        else:
+            try:
+                k, rotation, diagnostics[name] = match_lens(images["long.jpg"], images[name], base_k)
+            except (ValueError, cv2.error) as error:
+                raise ValueError(f"{name} alignment to long.jpg failed: {error}") from error
+        # E_i = R_relative E_long: exactly the same optical center, no triangulation.
+        cameras.append(rotation @ base_e)
+        intrinsics.append(k)
+    cameras = np.asarray(cameras, dtype=np.float32)
+    pixel_ks = np.asarray(intrinsics)
+    world_cameras = cameras.copy()
+    scale = prediction.scale_factor if prediction.is_metric else None
+    if scale is not None:
+        world_cameras[:, :3, 3] /= scale
+    means = prediction.gaussians.means.detach().float().cpu().numpy().reshape(-1, 3)
+    if len(means) != int(np.prod(prediction.depth.shape)):
+        raise ValueError("Expected one Gaussian per long.jpg processed pixel")
+    colors, covered, counts = fuse_colors(means, images, world_cameras, pixel_ks)
+    sh = prediction.gaussians.harmonics
+    # Keep the original learned appearance outside valid projected / visible rays.
+    flat_sh = sh.reshape(-1, 3, sh.shape[-1]).clone()
+    index = np.flatnonzero(covered)
+    flat_sh[index.tolist()] = 0
+    flat_sh[index.tolist(), :, 0] = sh.new_tensor((colors[index] - 0.5) / SH_C0)
+    prediction.gaussians.harmonics = flat_sh.reshape(sh.shape)
+    # COLMAP point colors must agree with the fused Gaussian colors, not the old image.
+    fused = prediction.processed_images.reshape(-1, 3).copy()
+    fused[index] = np.rint(np.clip(colors[index], 0, 1) * 255).astype(np.uint8)
+    prediction.processed_images = fused.reshape(prediction.processed_images.shape)
+    proc_ks = np.stack([resize_intrinsics(k, images[name].shape[:2], pred_hw)
+                        for name, k in zip(names, pixel_ks)]).astype(np.float32)
+    diagnostics.update(source="long.jpg", input_names=names, colored_points=counts,
+                       geometry_points=len(means), covered_points=int(covered.sum()),
+                       extrinsics=cameras.tolist(), intrinsics_processed=proc_ks.tolist(),
+                       processed_hw=list(pred_hw))
+    Path(export_dir).mkdir(parents=True, exist_ok=True)
+    with open(Path(export_dir) / "long_geometry_alignment.json", "w", encoding="utf-8") as file:
+        json.dump(diagnostics, file, indent=2)
+    return cameras, proc_ks, diagnostics

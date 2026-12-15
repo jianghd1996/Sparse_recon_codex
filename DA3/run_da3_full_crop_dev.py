@@ -239,11 +239,13 @@ def create_pixel_coordinate_grid(num_frames, height, width):
     return points_xyf
 
 
-def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_num, crop_ratio, export_size=None):
+def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_num, crop_ratio, export_size=None,
+                     input_cameras=None):
     processed_images = prediction.processed_images # np.array
     points_3d_conf = prediction.conf # np.array
-    extrinsics = prediction.extrinsics # np.array
-    intrinsics = prediction.intrinsics # np.array
+    # Geometry remains a single long view; camera metadata contains all three lenses.
+    extrinsics = (prediction.extrinsics if input_cameras is None else input_cameras[0]).copy()
+    intrinsics = (prediction.intrinsics if input_cameras is None else input_cameras[1]).copy()
     gaussians = prediction.gaussians # torch.tensor
     plys = gaussians.means # torch.tensor
     # opacitys = gaussians.opacities
@@ -283,8 +285,8 @@ def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_
     ori_intrinsic[:, 1, :] *= export_size[1] / height
 
     extrinsic_cp = extrinsics
-    intrinsic_cp = np.zeros((num_frames, 3, 3))
-    ori_intrinsic_cp = np.zeros((num_frames, 3, 3))
+    intrinsic_cp = np.zeros((len(extrinsics), 3, 3))
+    ori_intrinsic_cp = np.zeros((len(extrinsics), 3, 3))
     for idx in range(intrinsic_cp.shape[0]):
         intrinsic_cp[idx] = default_intrinsic[idx]
         ori_intrinsic_cp[idx] = ori_intrinsic[idx]
@@ -320,7 +322,7 @@ def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_
     # print(points_3d[0], points_rgb[0], extr[0], intr[0])
 
     # logger.info("Converting to COLMAP format")
-    reconstruction = batch_np_matrix_to_pycolmap_wo_track(points_3d, points_xyf, points_rgb, extr, intr,
+    reconstruction = batch_np_matrix_to_pycolmap_wo_track(points_3d, points_xyf, points_rgb.astype(np.float32) / 255.0, extr, intr,
                                                           export_size, image_names, use_new_view=True,\
                                                            shared_camera=False, camera_type="PINHOLE")
 
@@ -372,15 +374,41 @@ class run_DA3(object):
         logger.info(f"load DA3 to gpu. Time: {end_time - start_time} seconds")
 
         start_time = time.time()
-        prediction, render_result = self.model.inference(
-            images, export_dir = gs_render_path, infer_gs=True, export_format='gs_video', use_ray_pose=True, process_res=840, 
-            crop_ratio=args.crop_ratio, view_num=args.view_num, extra_view = extra_view)
+        from depth_anything_3.utils.long_geometry import prepare_long_geometry
+        from depth_anything_3.utils.export.gs import export_to_gs_video
+
+        # No multi-view inference / triangulation: mid and close supply texture only.
+        long_image = next(path for path in images if Path(path).name == "long.jpg")
+        prediction = self.model.inference(
+            [long_image], export_dir=None, infer_gs=True, export_format="gs_video",
+            use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
+        # Local DA3 revisions return either Prediction or (Prediction, render_result).
+        if isinstance(prediction, tuple):
+            prediction = prediction[0]
+        cameras, intrinsics, diagnostics = prepare_long_geometry(prediction, images, gs_render_path)
+        for name in ("mid.jpg", "close.jpg"):
+            stats = diagnostics[name]
+            logger.info(f"[long geometry] {name}: matches={stats['matches']}, "
+                        f"inliers={stats['inliers']}, median_error={stats['median_error_px']:.3f}px")
+        logger.info(f"[long geometry] points={diagnostics['geometry_points']}, "
+                    f"texture coverage={diagnostics['colored_points']}")
+        world_cameras = cameras.copy()
+        if prediction.is_metric and prediction.scale_factor is not None:
+            world_cameras[:, :3, 3] /= prediction.scale_factor
+        means = prediction.gaussians.means
+        render_result = export_to_gs_video(
+            prediction, gs_render_path, crop_ratio=args.crop_ratio,
+            view_num=args.view_num, extra_view=extra_view,
+            extrinsics=torch.as_tensor(world_cameras, device=means.device, dtype=means.dtype).unsqueeze(0),
+            intrinsics=torch.as_tensor(intrinsics, device=means.device, dtype=means.dtype).unsqueeze(0),
+        )
         end_time = time.time()
         logger.info(f"Forward and Rendering DONE. Time: {end_time - start_time} seconds")
 
         start_time = time.time()
         save_sparserecon(prediction, render_result, images, colmap_path, args.view_num, args.crop_ratio,
-                         export_size=getattr(args, "export_size", None))
+                         export_size=getattr(args, "export_size", None),
+                         input_cameras=(cameras, intrinsics))
         end_time = time.time()
         logger.info(f"Saving colmap info DONE. Time: {end_time - start_time} seconds")
 
@@ -400,3 +428,4 @@ class run_DA3(object):
         logger.info(f"Clear cache DONE. Time: {end_time - start_time} seconds")
 
         return render_result
+
