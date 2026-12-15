@@ -262,7 +262,8 @@ class DepthPointCloudTest(unittest.TestCase):
                                                     depth=np.full((1,24,32),2.),intrinsics=k[None]))
             out = Path(temp)/"output"
             for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth_native.npy","long_depth.png",
-                         "long_to_close.mp4","long_to_close.json","pointcloud_stats.json"]:
+                         "long_to_close.mp4","long_to_close.json","long_to_close_alpha.mp4",
+                         "long_to_close_alpha.json","pointcloud_stats.json"]:
                 self.assertTrue((out/name).is_file(),name)
             for name in ["long","mid","close"]:
                 self.assertTrue((out/"preview"/f"{name}_compare.png").is_file())

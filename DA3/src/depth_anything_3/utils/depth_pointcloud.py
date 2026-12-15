@@ -593,6 +593,10 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     finally:
         for renderer in renderers:
             renderer.close()
+    # Texture-domain baseline: reuse the same cameras/path, bypass point splats.
+    from .alpha_zoom import save_alpha_zoom_video
+    alpha_stats = save_alpha_zoom_video(images,cameras,pixel_ks,video_ks,video_hw,
+        output_dir/"long_to_close_alpha.mp4",frame_count=video_frames,fps=24)
     stats.update(status="ok",render_backend="torch_scatter",render_device=actual_render_device,infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
                  input_hw={name:list(image.shape[:2]) for name,image in images.items()},
                  replacement_depth_tolerance=REPLACEMENT_DEPTH_TOLERANCE,
@@ -601,6 +605,8 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},
                  lighting_alignment=lighting_stats,close_depth_guidance=close_depth_stats,
+                 alpha_video=dict(path="long_to_close_alpha.mp4",render_seconds=alpha_stats["render_seconds"],
+                                  encode_seconds=alpha_stats["encode_seconds"]),
                  video_end_zoom=VIDEO_END_ZOOM,
                  video_focus_close_uv=[images["close.jpg"].shape[1]/2,images["close.jpg"].shape[0]/2],
                  video_zoom_center_uv=[video_hw[1]/2,video_hw[0]/2],
