@@ -171,7 +171,8 @@ def _paint(points, colors, camera, intrinsic, image):
     return output
 
 
-def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sample_depth):
+def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sample_depth,
+                     exclusive=False):
     """Remove coarse centers only in the interior of valid fine-sample coverage."""
     mask = np.zeros(len(points),dtype=bool)
     if not len(points) or not np.isfinite(sample_depth).any():
@@ -185,8 +186,9 @@ def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sam
     inside = (grid[:,0] >= 0)&(grid[:,0] < sw)&(grid[:,1] >= 0)&(grid[:,1] < sh)
     ids,grid = ids[inside],grid[inside]
     fine_z = sample_depth[grid[:,1],grid[:,0]]
-    same_surface = (np.isfinite(fine_z)&(fine_z > 0)&
-                    (abs(z[ids]-fine_z) <= REPLACEMENT_DEPTH_TOLERANCE*fine_z))
+    same_surface = np.isfinite(fine_z)&(fine_z > 0)
+    if not exclusive:
+        same_surface &= abs(z[ids]-fine_z) <= REPLACEMENT_DEPTH_TOLERANCE*fine_z
     mask[ids[same_surface]] = True
     return mask
 
@@ -261,8 +263,12 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         # Remove the old long-based surface using its original depth, rather than
         # the changed close depth (otherwise a legitimate refinement leaves two layers).
         support_depth = np.where(valid_lens,long_target_z,np.inf)
+        if own_depth:
+            # Close owns valid interior pixels even when its refined surface
+            # differs from old long/mid depths; retain coarse points only in gaps.
+            support_depth = np.where(valid_lens,target_z_all,np.inf)
         remove = replacement_mask(points,cameras[lens],pixel_ks[lens],(mh,mw),
-                                  yy.shape,step,support_depth.reshape(yy.shape))
+                                  yy.shape,step,support_depth.reshape(yy.shape),exclusive=own_depth)
         target_uv,source = target_uv[valid_lens],source[valid_lens]
         supported_long = long_valid[valid_lens]
         removed = int(remove.sum())
@@ -283,11 +289,11 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         radii = np.concatenate([radii,new_radii])
         source_ids = np.concatenate([source_ids,np.full(len(new_points),lens,np.uint8)])
         regions[lens] = dict(extrinsic=cameras[lens],intrinsic=pixel_ks[lens],image_hw=(mh,mw),
-                             feather_fraction=FEATHER_FRACTION)
+                             feather_fraction=FEATHER_FRACTION,exclusive=own_depth)
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
                           geometry_source="close DA3 aligned to long" if own_depth else "long depth",
-                          own_depth_pixels=own_used,
+                          own_depth_pixels=own_used,exclusive_interior=own_depth,
                           rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
         stats[f"{label}_points"] = len(new_points)

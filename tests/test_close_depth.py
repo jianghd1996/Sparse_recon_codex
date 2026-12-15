@@ -61,6 +61,8 @@ class CloseDepthTest(unittest.TestCase):
         with patch.object(pc,'MAX_CLOSE_POINTS',16):
             base,base_rgb,xyz,rgb,stats,stages = pc.build_cloud(
                 np.full((h,w),4.),k,cameras,ks,images,True,own)
+        self.assertTrue(stages['_regions']['close'][2]['exclusive'])
+        self.assertTrue(stats['lenses']['close']['exclusive_interior'])
         self.assertEqual(stats['close_sample_step'],1)
         self.assertEqual(stats['close_points'],h*w)
         self.assertGreater(stats['removed_close_coarse_points'],0)

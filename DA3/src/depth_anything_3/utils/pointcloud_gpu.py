@@ -11,8 +11,9 @@ class TorchPointRenderer:
 
     CUDA is required by default. An explicit CPU device is supported for numerical
     regression tests only; production never silently falls back to CPU rendering.
-    Finer sources own their interiors only within the same-surface depth tolerance;
-    real foreground and pixels without finer coverage retain nearest-Z behavior.
+    Finer sources normally use a same-surface depth tolerance. An exclusive
+    replacement source owns covered interior pixels regardless of coarse depth.
+    Borders and pixels without finer coverage retain nearest-Z behavior.
     """
     def __init__(self, points, colors, device=None, chunk_size=PROJECTION_CHUNK_SIZE,
                  world_radii=None, source_ids=None, replacement_regions=None,
@@ -62,7 +63,8 @@ class TorchPointRenderer:
             self.replacement_regions[label] = dict(
                 extrinsic=torch.as_tensor(region["extrinsic"],device=device,dtype=torch.float32),
                 intrinsic=torch.as_tensor(region["intrinsic"],device=device,dtype=torch.float32),
-                image_hw=region["image_hw"],feather_fraction=region["feather_fraction"])
+                image_hw=region["image_hw"],feather_fraction=region["feather_fraction"],
+                exclusive=bool(region.get("exclusive",False)))
         self.chunk_size = chunk_size
         self.buffers = {}
         self.pixel_grids = {}
@@ -179,7 +181,8 @@ class TorchPointRenderer:
             for layer,region in sorted(self.replacement_regions.items()):
                 candidate = layer_depths[layer]
                 core = self._core_mask(region,e,k,(h,w),candidate)
-                eligible = core & (candidate <= global_depth*(1+self.replacement_depth_tolerance))
+                eligible = core if region["exclusive"] else (
+                    core & (candidate <= global_depth*(1+self.replacement_depth_tolerance)))
                 preferred[eligible] = layer
                 zbuffer[eligible] = candidate[eligible]
             for px,py,depths,point_ids,bound,sub_u,sub_v,screen in chunks:

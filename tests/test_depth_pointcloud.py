@@ -186,6 +186,9 @@ class DepthPointCloudTest(unittest.TestCase):
         depth[2,2] = np.inf
         remove = pc.replacement_mask(points,np.eye(4)[:3],np.eye(3),(10,10),(5,5),2,depth)
         np.testing.assert_array_equal(remove,[False,True,False,False])
+        exclusive = pc.replacement_mask(points,np.eye(4)[:3],np.eye(3),(10,10),(5,5),2,
+                                        depth,exclusive=True)
+        np.testing.assert_array_equal(exclusive,[False,True,False,True])
         remove = pc.replacement_mask(points,np.eye(4)[:3],np.eye(3),(10,10),(5,5),2,
                                       np.full((5,5),np.inf))
         self.assertFalse(remove.any())

@@ -58,6 +58,30 @@ class PointGPURegressionTest(unittest.TestCase):
             finally:
                 renderer.close()
 
+    def test_exclusive_close_interior_blocks_both_coarse_layers_even_when_nearer(self):
+        target_k = np.array([[2.,0,4],[0,2.,4],[0,0,1]],np.float32)
+        source_k = np.array([[2.,0,2],[0,2.,2],[0,0,1]],np.float32)
+        e = np.eye(4,dtype=np.float32)[:3]
+        colors = np.array([[255,0,0],[0,255,0],[0,0,255]],np.uint8)
+        regions = {2:dict(extrinsic=e,intrinsic=source_k,image_hw=(5,5),
+                          feather_fraction=.08,exclusive=True)}
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for close_x,expected in [(0.,[0,0,255]),(100.,[255,0,0])]:
+                # Old disks reach the close center, with depths far beyond the old
+                # 1% tolerance. Close must win only where it actually covers core.
+                points = np.array([[-1.,0,1.],[-1.,0,1.5],[close_x,0,2.]],np.float32)
+                renderer = gpu.TorchPointRenderer(points,colors,device=device,
+                    world_radii=np.array([5.,5.,5.],np.float32),
+                    source_ids=np.array([0,1,2]),replacement_regions=regions)
+                try:
+                    image,depth = renderer.render(e,target_k,(9,9))
+                    np.testing.assert_array_equal(image[4,4],expected)
+                    self.assertEqual(depth[4,4],2 if close_x == 0 else 1)
+                    # Feather border still uses the original nearest-Z rule.
+                    np.testing.assert_array_equal(image[4,2],[255,0,0])
+                finally:
+                    renderer.close()
+
     def test_world_sized_points_grow_with_focal_length_and_camera_approach(self):
         points = np.array([[0,0,10]],np.float32)
         colors = np.array([[255,0,0]],np.uint8)
