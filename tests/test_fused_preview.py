@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import cv2
 from PIL import Image
 import test_long_geometry as fixtures
 
@@ -101,6 +102,67 @@ class FusedPreviewTest(unittest.TestCase):
         np.testing.assert_allclose(captured["viewmats"][0], np.eye(4))
         self.assertEqual(color.shape, (8,10,3))
         self.assertEqual(alpha.shape, (8,10,1))
+
+    def test_long_to_close_video_endpoint_cameras_and_streamed_mp4(self):
+        gs = self.prediction().gaussians
+        cameras = np.tile(np.eye(4)[:3],(3,1,1))
+        cameras[:,2,3] = -2
+        ks = np.tile(np.array([[12.,0,5],[0,13.,4],[0,0,1.]]),(3,1,1))
+        ks[0,:2,:2] *= 3  # close, long, mid
+        ks[2,:2,:2] *= 2
+        names = ["close.jpg","long.jpg","mid.jpg"]
+        captured = []
+        def render(scene,pose,k,hw):
+            self.assertIs(scene,gs)
+            captured.append((pose.copy(),k.copy()))
+            return np.full((*hw,3),.4),np.ones((*hw,1))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"fused_long_to_close.mp4"
+            returned = preview.render_long_to_close_video(
+                gs,cameras,ks,names,(9,11),2,path,frame_count=5,fps=24,rasterize=render)
+            self.assertEqual(returned,str(path))
+            camera_path = json.loads(path.with_suffix(".json").read_text())
+            self.assertEqual(camera_path["frame_count"],5)
+            self.assertEqual(camera_path["fps"],24)
+            capture = cv2.VideoCapture(str(path))
+            try:
+                frames = []
+                while True:
+                    ok,frame = capture.read()
+                    if not ok:
+                        break
+                    frames.append(frame)
+            finally:
+                capture.release()
+            self.assertEqual(len(frames),5)
+            self.assertEqual(frames[0].shape,(10,12,3))  # odd sizes padded, K not stretched
+        np.testing.assert_allclose(captured[0][1],ks[1])
+        np.testing.assert_allclose(captured[-1][1],ks[0])
+        np.testing.assert_allclose(captured[2][1],(ks[1]+ks[0])/2)
+        np.testing.assert_allclose(captured[0][0][:,3],[0,0,-1])
+        np.testing.assert_allclose(cameras[:,2,3],-2)
+
+    def test_preview_accepts_added_points_and_reports_growth(self):
+        prediction = self.prediction()
+        before = prediction.gaussians
+        after = copy.copy(before)
+        for key in ["means","scales","rotations","harmonics","opacities"]:
+            tensor = getattr(before,key)
+            setattr(after,key,fixtures.ArrayTensor(np.concatenate([tensor,tensor],axis=1)))
+        cameras = np.tile(prediction.extrinsics[0],(3,1,1))
+        ks = np.tile(prediction.intrinsics[0],(3,1,1))
+        def render(gs,e,k,hw):
+            return np.zeros((*hw,3)),np.ones((*hw,1))
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+            for name in ["long.jpg","mid.jpg","close.jpg"]:
+                path = Path(temp)/name
+                Image.new("RGB",(10,8)).save(path)
+                paths.append(str(path))
+            report = preview.render_fused_previews(before,after,cameras,ks,paths,
+                                                   (8,10),None,temp,rasterize=render)
+        self.assertEqual(report["gaussian_count_before"],80)
+        self.assertEqual(report["gaussian_count_after"],160)
 
 
 if __name__ == "__main__":

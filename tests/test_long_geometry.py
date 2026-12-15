@@ -287,6 +287,7 @@ class LongGeometryTest(unittest.TestCase):
                      "depth_anything_3.utils.export", "depth_anything_3.utils.export.gs",
                      "depth_anything_3.utils.named_lens_trajectories",
                      "depth_anything_3.utils.fused_preview",
+                     "depth_anything_3.utils.lens_densify",
                      "depth_anything_3.utils.long_geometry"]:
             modules[name] = ModuleType(name)
         modules["depth_anything_3.utils.named_lens_trajectories"].validate_lens_names = lambda x:None
@@ -299,6 +300,9 @@ class LongGeometryTest(unittest.TestCase):
             calls["preview"] = (before, after, cameras, intrinsics, paths, hw, scale, directory)
             return dict(gaussian_count_after=80, views={})
         modules["depth_anything_3.utils.fused_preview"].render_fused_previews = preview
+        modules["depth_anything_3.utils.fused_preview"].render_long_to_close_video = lambda *a, **k:"zoom.mp4"
+        modules["depth_anything_3.utils.lens_densify"].densify_lens_gaussians = (
+            lambda pred, *a: (pred.gaussians, {"base_points":80,"output_points":80}))
         modules["depth_anything_3.utils.export.gs"].export_to_gs_video = export
         with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, modules):
             for name in ["long.jpg", "mid.jpg", "close.jpg"]:

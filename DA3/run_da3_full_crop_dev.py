@@ -396,18 +396,27 @@ class run_DA3(object):
         # Fusion replaces harmonics with a cloned tensor; retain the original for comparison.
         before_fusion = copy.copy(prediction.gaussians)
         cameras, intrinsics, diagnostics = prepare_long_geometry(prediction, images, gs_render_path)
+        from depth_anything_3.utils.lens_densify import densify_lens_gaussians
+        fused_gaussians, densify_stats = densify_lens_gaussians(
+            prediction, cameras, intrinsics, images, gs_render_path)
+        logger.info(f"Local surface densification: {densify_stats}")
         fused_ply = save_fused_gaussians(
-            prediction.gaussians, Path(gs_render_path) / "da3_fused.ply")
+            fused_gaussians, Path(gs_render_path) / "da3_fused.ply")
         logger.info(f"Saved unoptimized DA3 + projected colors: {fused_ply}")
-        from depth_anything_3.utils.fused_preview import render_fused_previews
+        from depth_anything_3.utils.fused_preview import render_fused_previews, render_long_to_close_video
         preview_dir = Path(gs_render_path) / "fused_preview"
         preview_stats = render_fused_previews(
-            before_fusion, prediction.gaussians, cameras, intrinsics, images,
+            before_fusion, fused_gaussians, cameras, intrinsics, images,
             prediction.depth.shape[-2:],
             prediction.scale_factor if prediction.is_metric else None, preview_dir,
         )
         logger.info(f"Saved three-camera still previews: {preview_dir}; "
                     f"points={preview_stats['gaussian_count_after']}, views={preview_stats['views']}")
+        zoom_video = render_long_to_close_video(
+            fused_gaussians, cameras, intrinsics, images, prediction.depth.shape[-2:],
+            prediction.scale_factor if prediction.is_metric else None,
+            Path(gs_render_path)/"fused_long_to_close.mp4", frame_count=args.view_num)
+        logger.info(f"Saved pure Gaussian long-to-close video: {zoom_video}")
         del before_fusion
         for name in ("mid.jpg", "close.jpg"):
             stats = diagnostics[name]
@@ -423,8 +432,10 @@ class run_DA3(object):
             if prediction.is_metric and prediction.scale_factor is not None:
                 world_cameras[:, :3, 3] /= prediction.scale_factor
             means = prediction.gaussians.means
+            render_prediction = copy.copy(prediction)
+            render_prediction.gaussians = fused_gaussians
             render_result = export_to_gs_video(
-                prediction, gs_render_path, crop_ratio=args.crop_ratio,
+                render_prediction, gs_render_path, crop_ratio=args.crop_ratio,
                 view_num=args.view_num, extra_view=extra_view,
                 extrinsics=torch.as_tensor(world_cameras, device=means.device, dtype=means.dtype).unsqueeze(0),
                 intrinsics=torch.as_tensor(intrinsics, device=means.device, dtype=means.dtype).unsqueeze(0),

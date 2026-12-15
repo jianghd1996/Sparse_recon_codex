@@ -40,8 +40,7 @@ def render_fused_previews(before, after, cameras, intrinsics, image_paths,
                           image_hw, scale_factor, output_dir, rasterize=None):
     """No trajectory, diffusion or optimization; six raw Gaussian renders total."""
     rasterize = _rasterize_camera if rasterize is None else rasterize
-    if before.means.shape != after.means.shape:
-        raise ValueError("Geometry point count changed during texture fusion")
+    # Densification intentionally adds points; retain the coarse scene for comparison.
     paths = sorted(image_paths, key=lambda path: Path(path).name)
     if len(paths) != 3 or len(cameras) != 3 or len(intrinsics) != 3:
         raise ValueError("Expected exactly three lens cameras for previews")
@@ -96,3 +95,65 @@ def render_fused_previews(before, after, cameras, intrinsics, image_paths,
     with open(output_dir / "preview_stats.json", "w", encoding="utf-8") as file:
         json.dump(report, file, indent=2)
     return report
+
+
+def long_to_close_path(cameras, intrinsics, image_names, frame_count=81):
+    """Interpolate original lens cameras, including focal lengths / principal points."""
+    from scipy.spatial.transform import Rotation, Slerp
+
+    if frame_count < 2:
+        raise ValueError("Video requires at least two frames")
+    names = [Path(path).name for path in image_names]
+    first, last = names.index("long.jpg"), names.index("close.jpg")
+    a, b = np.asarray(cameras[first])[:3,:4], np.asarray(cameras[last])[:3,:4]
+    times = np.linspace(0,1,frame_count)
+    c2w = Slerp([0,1], Rotation.from_matrix(np.stack([a[:,:3].T,b[:,:3].T])))(times).as_matrix()
+    centers = (1-times[:,None])*(-a[:,:3].T@a[:,3]) + times[:,None]*(-b[:,:3].T@b[:,3])
+    rotations = c2w.transpose(0,2,1)
+    poses = np.concatenate([rotations, -np.einsum("nij,nj->ni",rotations,centers)[...,None]], axis=2)
+    ks = ((1-times[:,None,None])*intrinsics[first] + times[:,None,None]*intrinsics[last])
+    poses[0], poses[-1] = a,b
+    return poses, ks
+
+
+def render_long_to_close_video(gaussians, cameras, intrinsics, image_paths, image_hw,
+                               scale_factor, output_path, frame_count=81, fps=24,
+                               rasterize=None):
+    """Stream a pure Gaussian zoom render to MP4; never invoke video diffusion."""
+    import cv2
+
+    rasterize = _rasterize_camera if rasterize is None else rasterize
+    paths = sorted(image_paths, key=lambda path: Path(path).name)
+    world = np.asarray(cameras, dtype=np.float32).copy()
+    if scale_factor is not None:
+        world[:,:3,3] /= scale_factor
+    poses, ks = long_to_close_path(world, np.asarray(intrinsics), paths, frame_count)
+    height, width = map(int,image_hw)
+    # mp4v expects even dimensions. Keep calibrated pixels intact and pad only if needed.
+    out_w, out_h = width + width%2, height + height%2
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True,exist_ok=True)
+    writer = cv2.VideoWriter(str(output_path),cv2.VideoWriter_fourcc(*"mp4v"),fps,(out_w,out_h))
+    if not writer.isOpened():
+        writer.release()
+        raise RuntimeError(f"Cannot open Gaussian preview video: {output_path}")
+    try:
+        for frame_id,(pose,k) in enumerate(zip(poses,ks)):
+            color,_ = rasterize(gaussians,pose,k,(height,width))
+            rgb = np.rint(np.clip(color,0,1)*255).astype(np.uint8)
+            if rgb.shape != (height,width,3):
+                raise ValueError(f"Unexpected Gaussian video frame: {rgb.shape}")
+            frame = cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
+            if (out_h,out_w) != (height,width):
+                frame = cv2.copyMakeBorder(frame,0,out_h-height,0,out_w-width,cv2.BORDER_CONSTANT)
+            writer.write(frame)
+            if frame_id == 0 or (frame_id+1)%10 == 0 or frame_id+1 == frame_count:
+                print(f"[Gaussian long-to-close] {frame_id+1}/{frame_count} frames",flush=True)
+    finally:
+        writer.release()
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError(f"Empty Gaussian preview video: {output_path}")
+    with open(output_path.with_suffix(".json"),"w",encoding="utf-8") as file:
+        json.dump(dict(frame_count=frame_count,fps=fps,image_hw=[height,width],
+                       extrinsics_world=poses.tolist(),intrinsics=ks.tolist()),file,indent=2)
+    return str(output_path)

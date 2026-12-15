@@ -31,7 +31,9 @@ results do not exercise the new path.
    the narrower fields, and feather the narrower image borders. Behind-camera,
    out-of-frame and reference-ray-occluded samples are excluded.
 5. Update color SH coefficients (DC only in fused regions), keeping means,
-   scales, rotations, opacities and Gaussian count unchanged. The same fused
+   scales, rotations, opacities and Gaussian count unchanged in the coarse grid.
+   The subsequent local densification stage creates a separate Gaussian scene
+   for PLY and preview rendering, as described below. The same fused
    colors initialize the COLMAP point cloud.
 6. Save the full unoptimized Gaussian PLY, including world positions, all SH
    coefficients (DC and higher bands), scales, wxyz rotations and opacity. The
@@ -88,8 +90,8 @@ than falling back to a three-image geometry inference.
 
 Assumptions: the scene is static, the images share an optical center, and lens
 distortion is small or already corrected. This version does not do lens
-undistortion, exposure matching, extra Gaussian densification or geometry
-optimization. Recoloring a fixed low-resolution Gaussian grid cannot recover
+undistortion, exposure matching or geometry optimization. Local surface
+densification increases texture sampling but does not estimate new geometry. Recoloring a fixed low-resolution Gaussian grid cannot recover
 missing geometric structures or all the additional telephoto detail.
 
 ## Validation
@@ -110,7 +112,8 @@ gsplat rasterization and end-to-end video / reconstruction require a server run.
 
 Each run also renders the original DA3 colors and the fused colors using all
 Gaussians at the calibrated long/mid/close cameras. These are still PNGs at the
-DA3 processed resolution, not trajectory frames or diffusion outputs. Rendering
+DA3 processed resolution, not diffusion outputs. A separate pure Gaussian
+long-to-close zoom video is also written, as described below. Rendering
 uses raw opacity (with only the same finite-endpoint clamp as the PLY), all SH
 bands and the calibrated principal points. It does not apply the legacy
 renderer's bottom-opacity pruning or 5x opacity boost. The DA3 model is offloaded
@@ -123,9 +126,52 @@ Files under `<case>/3dgs_render/fused_preview/`:
 - `*_alpha.png`: accumulated opacity; dark areas indicate low Gaussian coverage.
 - `*_compare.png`: left=input, middle=before fusion, right=after fusion.
 - `preview_stats.json`: total point counts before/after, projected centers in each
-  camera frustum, opacity distribution and alpha coverage/differences.
+  camera frustum, opacity distribution and alpha coverage/differences. Point counts and alpha can now differ because
+  the after scene includes local densification and coarse-point fading.
 
 The preview rasterizer preserves the data written to `da3_fused.ply`; the COLMAP
 `points3D.ply` is still only an initialization point cloud. A visually missing
 region cannot be diagnosed from point count alone: compare before/after images
 and alpha to distinguish original geometry/opacity issues from color mapping.
+
+
+## Local mid/close surface densification (enabled by default)
+
+`lens_densify.py` adds samples without running another depth model:
+
+1. Build the long camera-space depth surface from the original Gaussian grid.
+2. Map a regular grid of mid/close image pixel rays into that grid using the
+   calibrated same-center homography. Work in world coordinates with metric
+   scaling applied once.
+3. Bilinearly interpolate depth only in finite, positive 2x2 cells with positive
+   source opacity. Skip cells with more than 5% relative depth variation, so no
+   samples bridge foreground and background.
+4. Back-project samples to the long surface. Copy the local source rotation,
+   reduce Gaussian scales according to the sampling footprint, and sample the
+   corresponding high-resolution source image color into DC SH.
+5. Fade earlier coarse/mid opacities in areas actually covered by valid new
+   samples. Use optical-thickness weights and border feathering rather than
+   retaining full-opacity duplicates. Depth discontinuities and unsupported
+   areas retain their coarse points.
+
+Tune constants at the top of `DA3/src/depth_anything_3/utils/lens_densify.py`:
+
+- `MAX_NEW_PER_LENS=400000`, `MAX_NEW_TOTAL=800000`: conservative sampling caps.
+- `MAX_RELATIVE_DEPTH_JUMP=0.05`: depth-edge rejection threshold.
+- `MAX_CHILD_SCALE_RATIO=0.9`: require finer samples than the original grid.
+
+`da3_fused.ply` and all previews use the densified scene. `densification.json`
+records actual point growth, sampling steps and rejected depth-edge candidates.
+The original one-view grid remains intact for COLMAP initialization / optional
+3DGS optimization. This is resampling of existing geometry; it does not recover
+missing long-image geometry or automatically correct cross-photo exposure.
+
+## Long-to-close Gaussian zoom video
+
+`<case>/3dgs_render/fused_long_to_close.mp4` renders the densified scene from the
+long camera to the close camera, interpolating poses, focal lengths and principal
+points. Default length is the run's `view_num` (81 frames), at 24 FPS. No diffusion
+model or 3DGS optimization is used. Frames stream directly to MP4, so GPU / host
+memory does not grow with video length. The camera path is saved alongside as
+`fused_long_to_close.json`. The first and last frames use the corresponding exact
+original camera calibrations; odd image sizes are padded rather than stretched.
