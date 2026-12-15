@@ -13,10 +13,12 @@ camera metadata. Old cached DA3 results do not exercise the new path.
 2. Mutual SIFT matches and RANSAC estimate long-to-mid and long-to-close image
    homographies. No additional learned model or dependency is introduced;
    OpenCV needs `SIFT_create` (OpenCV 4.4+).
-3. With the predicted long intrinsic matrix, RQ decomposition recovers each
-   other camera's intrinsics and relative rotation:
+3. With the predicted long intrinsic matrix, RQ decomposition initializes each
+   other camera, followed by robust zero-skew pinhole fitting on matched points:
    `H = K_target R_relative inv(K_long)`. All optical centers are fixed equal.
-   Small relative rotations and principal-point offsets are supported. There is
+   RQ skew is recorded for diagnostics; acceptance is based on median / 95th
+   percentile reprojection errors of the constrained fit. Small relative
+   rotations and principal-point offsets are supported. There is
    no triangulation or independent mid/close depth inference.
 4. Project existing Gaussian centers into the original input images. Prefer the
    source with greater focal length in pixel units, retain long texture outside
@@ -48,13 +50,16 @@ Tune constants near the top of
 | MIN_INLIER_RATIO | 0.35 | Required inlier fraction |
 | RANSAC_PIXELS | 3.0 | RANSAC threshold in resized target pixels |
 | MAX_MEDIAN_ERROR | 4.0 | Accepted fitted-camera median error in resized target pixels |
-| MAX_SKEW_RATIO | 0.02 | Maximum skew before fitting zero-skew PINHOLE cameras |
+| MAX_P95_ERROR | 12.0 | Accepted fitted-camera 95th percentile error in resized target pixels |
 | FEATHER_FRACTION | 0.08 | Border blending width relative to the smaller image dimension |
 
 `long_geometry_alignment.json` is saved under the existing DA3 render output
 directory, beside the trajectory metadata. It records matches, inliers,
 reprojection errors, fitted homographies / cameras and fused-point coverage.
-The main log prints a summary. Failed matches raise a descriptive error rather
+The main log prints a summary. Failed alignment also writes this JSON with
+status=failed, failed_image and failed_match diagnostics (including the fitted
+errors and initial skew when available). Skew alone no longer rejects the fit.
+A large residual still raises an error. Failed matches raise a descriptive error rather
 than falling back to a three-image geometry inference.
 
 Assumptions: the scene is static, the images share an optical center, and lens

@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 from PIL import Image
 from scipy.linalg import rq
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
 
 MATCH_MAX_SIDE = 1600
 SIFT_FEATURES = 12000
@@ -18,10 +20,17 @@ RANSAC_PIXELS = 3.0  # measured in the resized target matching image
 MIN_INLIERS = 20
 MIN_INLIER_RATIO = 0.35
 MAX_MEDIAN_ERROR = 4.0  # same resized-target coordinates
+MAX_P95_ERROR = 12.0
 MAX_SKEW_RATIO = 0.02
 FEATHER_FRACTION = 0.08
 CHUNK_SIZE = 131072
 SH_C0 = 0.28209479177387814
+
+
+class LensAlignmentError(ValueError):
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 def load_rgb(path):
@@ -45,7 +54,7 @@ def project(points, extrinsic, intrinsic):
     return uv, camera[:, 2]
 
 
-def decompose_same_center(homography, base_intrinsic):
+def decompose_same_center(homography, base_intrinsic, allow_skew=False):
     """H = K_target R_relative inv(K_long), with zero-skew pinhole output."""
     matrix = np.asarray(homography, dtype=np.float64) @ base_intrinsic
     if not np.isfinite(matrix).all() or abs(np.linalg.det(matrix)) < 1e-12:
@@ -58,11 +67,59 @@ def decompose_same_center(homography, base_intrinsic):
     k /= k[2, 2]
     if np.linalg.det(rotation) < 0 or min(k[0, 0], k[1, 1]) <= 0:
         raise ValueError("Invalid same-center camera decomposition")
-    if abs(k[0, 1]) / min(k[0, 0], k[1, 1]) > MAX_SKEW_RATIO:
+    if not allow_skew and abs(k[0, 1]) / min(k[0, 0], k[1, 1]) > MAX_SKEW_RATIO:
         raise ValueError("Large fitted skew: check matching, distortion or same-center assumption")
     # COLMAP PINHOLE and the renderer use fx, fy, cx, cy.
-    k[0, 1] = 0
+    if not allow_skew:
+        k[0, 1] = 0
     return k, rotation
+
+
+def fit_same_center(p0, p1, homography, base_intrinsic, target_hw):
+    """Fit zero-skew K and rotation to inliers, all in matching-image pixels.
+
+    RQ is only an initializer. Its skew is a diagnostic, not an acceptance gate:
+    the fixed DA3 intrinsic estimate and noisy homography may not decompose into
+    an exactly zero-skew camera. Acceptance uses the fitted image-space errors.
+    """
+    initial_k, initial_r = decompose_same_center(homography, base_intrinsic, allow_skew=True)
+    h, w = target_hw
+    side = max(h, w)
+    rays = np.column_stack([p0, np.ones(len(p0))]) @ np.linalg.inv(base_intrinsic).T
+    def unpack(parameters):
+        fx, fy = np.exp(parameters[:2])
+        k = np.array([[fx, 0, parameters[2]], [0, fy, parameters[3]], [0, 0, 1.]])
+        return k, Rotation.from_rotvec(parameters[4:]).as_matrix()
+    def residual(parameters):
+        k, r = unpack(parameters)
+        camera = rays @ r.T
+        projected = camera @ k.T
+        z = projected[:, 2:3]
+        z = np.where(abs(z) < 1e-8, np.where(z < 0, -1e-8, 1e-8), z)
+        return (projected[:, :2] / z - p1).ravel()
+    lower = [np.log(side * .05)] * 2 + [-.5*w, -.5*h] + [-np.pi] * 3
+    upper = [np.log(side * 100)] * 2 + [1.5*w, 1.5*h] + [np.pi] * 3
+    initial = np.r_[np.log(initial_k[[0, 1], [0, 1]]), initial_k[:2, 2],
+                    Rotation.from_matrix(initial_r).as_rotvec()]
+    initial = np.clip(initial, np.array(lower) + 1e-7, np.array(upper) - 1e-7)
+    fit = least_squares(residual, initial, bounds=(lower, upper), loss="soft_l1",
+                        f_scale=2.0, x_scale="jac", max_nfev=300)
+    k, rotation = unpack(fit.x)
+    errors = np.linalg.norm(residual(fit.x).reshape(-1, 2), axis=1)
+    forward = (rays @ rotation.T)[:, 2] > 1e-6
+    stats = dict(initial_skew_ratio=float(abs(initial_k[0, 1]) /
+                                         min(initial_k[0, 0], initial_k[1, 1])),
+                 median_error_px=float(np.median(errors)), p95_error_px=float(np.percentile(errors, 95)),
+                 optimizer_success=bool(fit.success), optimizer_message=str(fit.message),
+                 intrinsic_matching=k.tolist(), relative_rotation=rotation.tolist(),
+                 positive_depth_fraction=float(forward.mean()))
+    if (not np.isfinite(errors).all() or not forward.all() or
+            stats["median_error_px"] > MAX_MEDIAN_ERROR or stats["p95_error_px"] > MAX_P95_ERROR):
+        raise LensAlignmentError(
+            f"Zero-skew same-center fit rejected: median={stats['median_error_px']:.2f}px, "
+            f"p95={stats['p95_error_px']:.2f}px, initial_skew={stats['initial_skew_ratio']:.4f}",
+            stats)
+    return k, rotation, stats
 
 
 def _matching_image(rgb):
@@ -107,16 +164,19 @@ def match_lens(base_rgb, target_rgb, base_intrinsic):
     if hull_area < 0.01 * target.size:
         raise ValueError("Lens matches cover less than 1% of target image")
     homography = np.linalg.inv(target_scale) @ h_small @ source_scale
-    k, rotation = decompose_same_center(homography, base_intrinsic)
-    fitted = target_scale @ k @ rotation @ np.linalg.inv(base_intrinsic) @ np.linalg.inv(source_scale)
-    projected = cv2.perspectiveTransform(p0[:, None], fitted)[:, 0]
-    error = np.linalg.norm(projected - p1, axis=1)
-    median = float(np.median(error[inlier]))
-    if not np.isfinite(median) or median > MAX_MEDIAN_ERROR:
-        raise ValueError(f"Same-center pinhole fit error {median:.2f}px; inspect lens alignment")
-    return k, rotation, dict(matches=len(pairs), inliers=int(inlier.sum()),
-                             median_error_px=median, homography=homography.tolist(),
-                             intrinsic=k.tolist(), relative_rotation=rotation.tolist())
+    diagnostics = dict(matches=len(pairs), inliers=int(inlier.sum()),
+                       homography=homography.tolist(), error_coordinate_system="resized target pixels",
+                       source_match_scale=source_scale.tolist(), target_match_scale=target_scale.tolist(),
+                       source_inliers=p0[inlier][:300].tolist(), target_inliers=p1[inlier][:300].tolist())
+    try:
+        k_small, rotation, fit_stats = fit_same_center(
+            p0[inlier], p1[inlier], h_small, source_scale @ base_intrinsic, target.shape)
+    except LensAlignmentError as error:
+        diagnostics.update(error.diagnostics)
+        raise LensAlignmentError(str(error), diagnostics) from error
+    k = np.linalg.inv(target_scale) @ k_small
+    diagnostics.update(fit_stats, intrinsic=k.tolist())
+    return k, rotation, diagnostics
 
 
 def _sample(rgb, uv):
@@ -202,6 +262,12 @@ def prepare_long_geometry(prediction, image_paths, export_dir):
             try:
                 k, rotation, diagnostics[name] = match_lens(images["long.jpg"], images[name], base_k)
             except (ValueError, cv2.error) as error:
+                failure = dict(source="long.jpg", status="failed", failed_image=name, error=str(error),
+                               input_names=names, completed_matches=diagnostics,
+                               failed_match=getattr(error, "diagnostics", {}))
+                Path(export_dir).mkdir(parents=True, exist_ok=True)
+                with open(Path(export_dir) / "long_geometry_alignment.json", "w", encoding="utf-8") as file:
+                    json.dump(failure, file, indent=2)
                 raise ValueError(f"{name} alignment to long.jpg failed: {error}") from error
         # E_i = R_relative E_long: exactly the same optical center, no triangulation.
         cameras.append(rotation @ base_e)

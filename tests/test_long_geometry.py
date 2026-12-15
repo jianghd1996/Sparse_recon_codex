@@ -94,6 +94,50 @@ class LongGeometryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lg.match_lens(blank, blank, self.k)
 
+    def test_skew_is_diagnostic_and_zero_skew_fit_uses_pixel_error(self):
+        x, y = np.meshgrid(np.linspace(20,300,15), np.linspace(20,220,15))
+        source = np.column_stack([x.ravel(), y.ravel()])
+        target_k = self.k.copy()
+        target_k[0,0] *= 2
+        target_k[1,1] *= 2
+        target_k[0,1] = .025 * min(target_k[0,0], target_k[1,1])
+        homography = target_k @ np.linalg.inv(self.k)
+        target = cv2.perspectiveTransform(source[:,None], homography)[:,0]
+        # The old RQ check rejects this even though a useful zero-skew fit exists.
+        with self.assertRaises(ValueError):
+            lg.decompose_same_center(homography, self.k)
+        k, rotation, stats = lg.fit_same_center(source, target, homography, self.k, (480,640))
+        self.assertGreater(stats["initial_skew_ratio"], lg.MAX_SKEW_RATIO)
+        self.assertEqual(k[0,1], 0)
+        self.assertLess(stats["median_error_px"], lg.MAX_MEDIAN_ERROR)
+        self.assertLess(stats["p95_error_px"], lg.MAX_P95_ERROR)
+        np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-8)
+        # A very poor same-center fit still fails; the fix does not disable validation.
+        target_k[0,1] = .8 * min(target_k[0,0], target_k[1,1])
+        homography = target_k @ np.linalg.inv(self.k)
+        target = cv2.perspectiveTransform(source[:,None], homography)[:,0]
+        with self.assertRaises(lg.LensAlignmentError) as caught:
+            lg.fit_same_center(source, target, homography, self.k, (480,640))
+        self.assertIn("p95_error_px", caught.exception.diagnostics)
+
+    def test_alignment_failure_writes_diagnostics(self):
+        import json
+        prediction = self.make_prediction()
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+            for name in ["long.jpg", "mid.jpg", "close.jpg"]:
+                path = Path(temp) / name
+                Image.new("RGB", (10,8), (100,100,100)).save(path)
+                paths.append(str(path))
+            failure = lg.LensAlignmentError("fit rejected", {"initial_skew_ratio":.2, "median_error_px":9.})
+            with patch.object(lg, "match_lens", side_effect=failure), self.assertRaises(ValueError):
+                lg.prepare_long_geometry(prediction, paths, temp)
+            diagnostics = json.loads((Path(temp)/"long_geometry_alignment.json").read_text())
+            self.assertEqual(diagnostics["status"], "failed")
+            self.assertEqual(diagnostics["failed_image"], "close.jpg")
+            self.assertEqual(diagnostics["failed_match"]["initial_skew_ratio"], .2)
+            self.assertEqual(prediction.extrinsics.shape[0], 1)
+
     def test_fusion_density_coverage_feather_and_occlusion(self):
         k0 = np.array([[10., 0, 10], [0, 10., 10], [0, 0, 1]])
         ks = np.stack([k0.copy(), k0, k0.copy()])
