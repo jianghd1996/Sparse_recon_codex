@@ -265,9 +265,9 @@ class LongGeometryTest(unittest.TestCase):
             return prediction, None  # local API tuple return
         def prepare(pred, images, export):
             calls["prepare"] = images
-            extr = np.tile(self.e, (3,1,1))
+            extr = np.tile(self.e, (len(images),1,1))
             extr[:,:,3] = [0,0,-2]
-            return extr, np.tile(self.k, (3,1,1)), {
+            return extr, np.tile(self.k, (len(images),1,1)), {
                 "mid.jpg":dict(matches=40, inliers=35, median_error_px=.2),
                 "close.jpg":dict(matches=30, inliers=28, median_error_px=.3),
                 "geometry_points":80, "colored_points":{}}
@@ -292,6 +292,7 @@ class LongGeometryTest(unittest.TestCase):
             modules[name] = ModuleType(name)
         modules["depth_anything_3.utils.named_lens_trajectories"].validate_lens_names = lambda x:None
         modules["depth_anything_3.utils.long_geometry"].prepare_long_geometry = prepare
+        modules["depth_anything_3.utils.long_geometry"].select_lens_images = lg.select_lens_images
         def save_fused(gs, path):
             calls["fused_ply"] = (gs, path)
             return str(path)
@@ -322,18 +323,19 @@ class LongGeometryTest(unittest.TestCase):
             self.assertNotIn("export", calls)  # no planner / rasterizer / trajectory rendering
             self.assertEqual(calls["fused_ply"][1].name, "da3_fused.ply")
             self.assertIs(calls["fused_ply"][0], prediction.gaussians)
-            self.assertEqual(calls["preview"][-1].name, "fused_preview")
+            self.assertEqual(calls["preview"][-1].name, "fused_preview_long_mid")
+            self.assertEqual([Path(p).name for p in calls["prepare"]],["long.jpg","mid.jpg"])
             self.assertIsNot(calls["preview"][0], calls["preview"][1])
             self.assertIsNone(calls["save_render_result"])
-            self.assertEqual(calls["save"]["input_cameras"][0].shape, (3,3,4))
+            self.assertEqual(calls["save"]["input_cameras"][0].shape, (2,3,4))
             calls = video_calls
         self.assertEqual(result, "render-result")
         self.assertEqual([Path(p).name for p in calls["forward"][0]], ["long.jpg"])
         self.assertIsNone(calls["forward"][1]["export_dir"])
         self.assertTrue(calls["forward"][1]["infer_gs"])
-        self.assertEqual(calls["export"]["extrinsics"].shape, (1,3,3,4))
+        self.assertEqual(calls["export"]["extrinsics"].shape, (1,2,3,4))
         np.testing.assert_allclose(calls["export"]["extrinsics"][0,:,2,3], -1)
-        self.assertEqual(calls["save"]["input_cameras"][0].shape, (3,3,4))
+        self.assertEqual(calls["save"]["input_cameras"][0].shape, (2,3,4))
         np.testing.assert_allclose(calls["save"]["input_cameras"][0][:,2,3], -2)
 
     def test_colmap_single_geometry_three_inputs_and_405_planned_cameras(self):

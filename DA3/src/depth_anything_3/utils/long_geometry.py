@@ -27,6 +27,15 @@ CHUNK_SIZE = 131072
 SH_C0 = 0.28209479177387814
 
 
+def select_lens_images(image_paths, active_names=("long.jpg", "mid.jpg")):
+    """Select this experiment's inputs without requiring deletion of close.jpg."""
+    by_name = {Path(path).name: path for path in image_paths}
+    missing = set(active_names) - by_name.keys()
+    if missing:
+        raise ValueError(f"Missing active lens images: {sorted(missing)}")
+    return [by_name[name] for name in sorted(active_names)]
+
+
 def save_fused_gaussians(gaussians, output_path):
     """Write standard binary 3DGS PLY with all fused SH bands, without optimization.
 

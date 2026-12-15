@@ -27,6 +27,16 @@ class FusedPreviewTest(unittest.TestCase):
         fixture.setUp()
         return fixture.make_prediction()
 
+    def test_long_mid_camera_path_needs_no_close(self):
+        cameras = np.tile(np.eye(4)[:3],(2,1,1))
+        ks = np.tile(np.eye(3),(2,1,1))
+        ks[1,:2,:2] *= 2
+        poses,calibrations = preview.long_to_close_path(
+            cameras,ks,["long.jpg","mid.jpg"],5,end_name="mid.jpg")
+        self.assertEqual(len(poses),5)
+        np.testing.assert_allclose(calibrations[0],ks[0])
+        np.testing.assert_allclose(calibrations[-1],ks[1])
+
     def test_six_renders_files_metrics_and_metric_camera_scale(self):
         prediction = self.prediction()
         before = copy.copy(prediction.gaussians)

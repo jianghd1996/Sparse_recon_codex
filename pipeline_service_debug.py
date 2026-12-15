@@ -393,8 +393,16 @@ class SparseRecon:
 
     def init_recon(self, work_dir:str):
         self.img_path = os.path.join(work_dir, "image")
-        self.list_imgs = [x for x in os.listdir(self.img_path) if x.lower().endswith(('.png', '.jpg', '.jpeg'))]
-        self.list_imgs.sort()
+        # Stage only the two active images, so even preprocessing ignores close.
+        self.list_imgs = ["long.jpg", "mid.jpg"]
+        for name in self.list_imgs:
+            if not os.path.isfile(os.path.join(self.img_path,name)):
+                raise FileNotFoundError(os.path.join(self.img_path,name))
+        active_path = os.path.join(work_dir,"image_long_mid")
+        os.makedirs(active_path,exist_ok=True)
+        for name in self.list_imgs:
+            shutil.copy2(os.path.join(self.img_path,name),os.path.join(active_path,name))
+        self.img_path = active_path
 
         print(f"total num of img {len(self.list_imgs)}")
         if len(self.list_imgs) < 1:
@@ -404,7 +412,7 @@ class SparseRecon:
         self.gs_render_path = os.path.join(work_dir, "3dgs_render")
         # self.gs_render_vid_path =  os.path.join(self.gs_render_path, "gs_render.mp4")
         # Keep original-only reconstruction separate from cached generated frames.
-        self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon")
+        self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon_long_mid")
         self.vid_path = f"{self.gen_vid_path}/result.mp4"
         self.livephoto_vid_path = f"{self.gen_vid_path}/livephoto.mp4"
         self.colmap_path = os.path.join(self.gen_vid_path, "sparse", "0")

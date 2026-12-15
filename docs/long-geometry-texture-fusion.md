@@ -1,4 +1,24 @@
-# Single-long geometry and three-lens texture fusion
+# Single-long geometry and lens texture fusion
+
+## Current temporary mode: long + mid only
+
+The entry point currently stages only `long.jpg` and `mid.jpg` into
+`<case>/image_long_mid/`. `close.jpg` may stay in the original image folder but
+is excluded from preprocessing, matching, texture fusion, densification and
+rendering. A folder containing only long/mid is also supported. DA3 still sees
+only long. No diffusion or 3DGS optimization is enabled by default.
+
+Current outputs:
+
+- `3dgs_render/da3_fused.ply`: long geometry with mid texture and local densification.
+- `3dgs_render/fused_preview_long_mid/`: long/mid renders and comparisons.
+- `3dgs_render/fused_long_to_mid.mp4`: pure Gaussian long-to-mid zoom.
+- `geometry_recon_long_mid/`: isolated COLMAP / optional reconstruction inputs.
+
+Previous close preview files / videos may remain in their old folders; the new
+preview folder and video name distinguish this test. The rest of this document
+describes the general three-lens implementation retained for reference.
+
 
 This experiment is enabled directly on `experiment/three-lens-trajectories`.
 The run entry point now defaults to **unoptimized fused Gaussian preview**:

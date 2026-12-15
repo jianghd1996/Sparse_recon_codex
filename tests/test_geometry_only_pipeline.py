@@ -74,6 +74,26 @@ class GeometryOnlyPipelineTest(unittest.TestCase):
         self.assertTrue(config["run_DA3"])
         self.assertFalse(config["run_3dgs_iter"])  # default preview saves the unoptimized fused PLY
 
+    def test_input_staging_excludes_close_and_keeps_source_files(self):
+        import os
+        import shutil
+        tree = ast.parse((ROOT/"pipeline_service_debug.py").read_text())
+        cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="SparseRecon")
+        init = next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="init_recon")
+        scope = dict(os=os,shutil=shutil,logger=SimpleNamespace(error=lambda *_:None))
+        run_blocks([init],scope)
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)/"image"
+            source.mkdir()
+            for name in ["long.jpg","mid.jpg","close.jpg"]:
+                (source/name).write_bytes(name.encode())
+            obj = SimpleNamespace(args=SimpleNamespace(run_gen_video=False),export_dir=str(Path(temp)/"export"))
+            scope["init_recon"](obj,temp)
+            self.assertEqual(obj.list_imgs,["long.jpg","mid.jpg"])
+            self.assertEqual(sorted(p.name for p in Path(obj.img_path).iterdir()),["long.jpg","mid.jpg"])
+            self.assertEqual((source/"close.jpg").read_bytes(),b"close.jpg")
+            self.assertEqual(Path(obj.gen_vid_path).name,"geometry_recon_long_mid")
+
 
 if __name__ == "__main__":
     unittest.main()

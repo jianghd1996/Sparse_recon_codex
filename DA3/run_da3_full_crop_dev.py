@@ -371,8 +371,8 @@ class run_DA3(object):
         extra_view = args.extra_view
 
         images = sorted(str(f) for f in Path(img_path).iterdir() if f.suffix.lower() in {".png", ".jpg", ".jpeg"})
-        from depth_anything_3.utils.named_lens_trajectories import validate_lens_names
-        validate_lens_names(images)
+        from depth_anything_3.utils.long_geometry import select_lens_images
+        images = select_lens_images(images)
 
         start_time = time.time()
         self.model.to(device=self.device)
@@ -382,7 +382,7 @@ class run_DA3(object):
         start_time = time.time()
         from depth_anything_3.utils.long_geometry import prepare_long_geometry, save_fused_gaussians
 
-        # No multi-view inference / triangulation: mid and close supply texture only.
+        # No multi-view inference / triangulation: mid supplies texture only in this temporary test.
         long_image = next(path for path in images if Path(path).name == "long.jpg")
         prediction = self.model.inference(
             [long_image], export_dir=None, infer_gs=True, export_format="gs_video",
@@ -404,21 +404,22 @@ class run_DA3(object):
             fused_gaussians, Path(gs_render_path) / "da3_fused.ply")
         logger.info(f"Saved unoptimized DA3 + projected colors: {fused_ply}")
         from depth_anything_3.utils.fused_preview import render_fused_previews, render_long_to_close_video
-        preview_dir = Path(gs_render_path) / "fused_preview"
+        preview_dir = Path(gs_render_path) / "fused_preview_long_mid"
         preview_stats = render_fused_previews(
             before_fusion, fused_gaussians, cameras, intrinsics, images,
             prediction.depth.shape[-2:],
             prediction.scale_factor if prediction.is_metric else None, preview_dir,
         )
-        logger.info(f"Saved three-camera still previews: {preview_dir}; "
+        logger.info(f"Saved long/mid still previews: {preview_dir}; "
                     f"points={preview_stats['gaussian_count_after']}, views={preview_stats['views']}")
         zoom_video = render_long_to_close_video(
             fused_gaussians, cameras, intrinsics, images, prediction.depth.shape[-2:],
             prediction.scale_factor if prediction.is_metric else None,
-            Path(gs_render_path)/"fused_long_to_close.mp4", frame_count=args.view_num)
-        logger.info(f"Saved pure Gaussian long-to-close video: {zoom_video}")
+            Path(gs_render_path)/"fused_long_to_mid.mp4", frame_count=args.view_num,
+            end_name="mid.jpg")
+        logger.info(f"Saved pure Gaussian long-to-mid video: {zoom_video}")
         del before_fusion
-        for name in ("mid.jpg", "close.jpg"):
+        for name in ("mid.jpg",):
             stats = diagnostics[name]
             logger.info(f"[long geometry] {name}: matches={stats['matches']}, "
                         f"inliers={stats['inliers']}, median_error={stats['median_error_px']:.3f}px")

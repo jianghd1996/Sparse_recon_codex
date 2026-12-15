@@ -1,4 +1,4 @@
-"""Three original-camera still renders of the exact unoptimized fused Gaussians."""
+"""Original-camera still renders of the exact unoptimized fused Gaussians."""
 import json
 from pathlib import Path
 
@@ -38,12 +38,12 @@ def _rasterize_camera(gaussians, extrinsic, intrinsic, image_hw):
 
 def render_fused_previews(before, after, cameras, intrinsics, image_paths,
                           image_hw, scale_factor, output_dir, rasterize=None):
-    """No trajectory, diffusion or optimization; six raw Gaussian renders total."""
+    """No trajectory, diffusion or optimization; two raw Gaussian renders per input camera."""
     rasterize = _rasterize_camera if rasterize is None else rasterize
     # Densification intentionally adds points; retain the coarse scene for comparison.
     paths = sorted(image_paths, key=lambda path: Path(path).name)
-    if len(paths) != 3 or len(cameras) != 3 or len(intrinsics) != 3:
-        raise ValueError("Expected exactly three lens cameras for previews")
+    if len(paths) not in (2,3) or len(cameras) != len(paths) or len(intrinsics) != len(paths):
+        raise ValueError("Expected matching input images and lens cameras for previews")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     extrinsics = np.asarray(cameras, dtype=np.float32).copy()
@@ -97,14 +97,14 @@ def render_fused_previews(before, after, cameras, intrinsics, image_paths,
     return report
 
 
-def long_to_close_path(cameras, intrinsics, image_names, frame_count=81):
+def long_to_close_path(cameras, intrinsics, image_names, frame_count=81, end_name="close.jpg"):
     """Interpolate original lens cameras, including focal lengths / principal points."""
     from scipy.spatial.transform import Rotation, Slerp
 
     if frame_count < 2:
         raise ValueError("Video requires at least two frames")
     names = [Path(path).name for path in image_names]
-    first, last = names.index("long.jpg"), names.index("close.jpg")
+    first, last = names.index("long.jpg"), names.index(end_name)
     a, b = np.asarray(cameras[first])[:3,:4], np.asarray(cameras[last])[:3,:4]
     times = np.linspace(0,1,frame_count)
     c2w = Slerp([0,1], Rotation.from_matrix(np.stack([a[:,:3].T,b[:,:3].T])))(times).as_matrix()
@@ -118,7 +118,7 @@ def long_to_close_path(cameras, intrinsics, image_names, frame_count=81):
 
 def render_long_to_close_video(gaussians, cameras, intrinsics, image_paths, image_hw,
                                scale_factor, output_path, frame_count=81, fps=24,
-                               rasterize=None):
+                               rasterize=None, end_name="close.jpg"):
     """Stream a pure Gaussian zoom render to MP4; never invoke video diffusion."""
     import cv2
 
@@ -127,7 +127,7 @@ def render_long_to_close_video(gaussians, cameras, intrinsics, image_paths, imag
     world = np.asarray(cameras, dtype=np.float32).copy()
     if scale_factor is not None:
         world[:,:3,3] /= scale_factor
-    poses, ks = long_to_close_path(world, np.asarray(intrinsics), paths, frame_count)
+    poses, ks = long_to_close_path(world, np.asarray(intrinsics), paths, frame_count, end_name)
     height, width = map(int,image_hw)
     # mp4v expects even dimensions. Keep calibrated pixels intact and pad only if needed.
     out_w, out_h = width + width%2, height + height%2
@@ -148,7 +148,7 @@ def render_long_to_close_video(gaussians, cameras, intrinsics, image_paths, imag
                 frame = cv2.copyMakeBorder(frame,0,out_h-height,0,out_w-width,cv2.BORDER_CONSTANT)
             writer.write(frame)
             if frame_id == 0 or (frame_id+1)%10 == 0 or frame_id+1 == frame_count:
-                print(f"[Gaussian long-to-close] {frame_id+1}/{frame_count} frames",flush=True)
+                print(f"[Gaussian long-to-{Path(end_name).stem}] {frame_id+1}/{frame_count} frames",flush=True)
     finally:
         writer.release()
     if not output_path.is_file() or output_path.stat().st_size == 0:

@@ -87,6 +87,13 @@ class LensDensifyTest(unittest.TestCase):
         for key in output:
             np.testing.assert_array_equal(output[key],args[0][key])
 
+    def test_long_mid_only_has_no_close_samples(self):
+        attrs,hw,cameras,ks,images = self.scene()
+        images.pop("close.jpg")
+        result,stats = dense.densify_arrays(attrs,hw,cameras[1:],ks[1:],images)
+        self.assertEqual(list(stats["lenses"]),["mid.jpg"])
+        self.assertGreater(len(result["means"]),len(attrs["means"]))
+
     def test_tensor_adapter_keeps_colmap_grid_and_exports_all_added_points(self):
         fixture = fixtures.LongGeometryTest()
         fixture.setUp()
