@@ -151,6 +151,27 @@ def sample_surface(depth, uv):
     return valid,(corners*weights).sum(1)
 
 
+def sample_close_surface(depth, uv):
+    """Use bilinear depth on smooth cells, nearest finite depth at discontinuities.
+
+    No averaging across depth boundaries; genuinely invalid/out-of-view samples
+    remain holes. This retains close texture samples rejected by smoothness checks.
+    """
+    valid,z = sample_surface(depth,uv)
+    values = np.full(len(uv),np.nan)
+    values[valid] = z
+    h,w = depth.shape
+    candidates = np.flatnonzero(~valid & np.isfinite(uv).all(1) &
+        (uv[:,0] >= 0)&(uv[:,0] <= w-1)&(uv[:,1] >= 0)&(uv[:,1] <= h-1))
+    x,y = np.rint(uv[candidates]).astype(np.int64).T
+    nearest = depth[y,x]
+    good = np.isfinite(nearest)&(nearest > 0)
+    ids = candidates[good]
+    valid[ids] = True
+    values[ids] = nearest[good]
+    return valid,values[valid],len(ids)
+
+
 def _feather(uv, hw):
     h,w = hw
     edge = np.minimum.reduce([uv[:,0],w-1-uv[:,0],uv[:,1],h-1-uv[:,1]])
@@ -225,16 +246,20 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         budget = MAX_CLOSE_POINTS if name == "close.jpg" else MAX_MID_POINTS
         exclusive_close = name == "close.jpg"
         own_depth = close_depth is not None and exclusive_close
-        step = 1 if own_depth else max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
-        yy,xx = np.meshgrid(np.arange(step/2-.5,mh if own_depth else mh-1,step),
-                            np.arange(step/2-.5,mw if own_depth else mw-1,step),indexing="ij")
+        step = 1 if exclusive_close else max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
+        yy,xx = np.meshgrid(np.arange(step/2-.5,mh if exclusive_close else mh-1,step),
+                            np.arange(step/2-.5,mw if exclusive_close else mw-1,step),indexing="ij")
         target_uv = np.column_stack([xx.ravel(),yy.ravel()])
         mapping = long_k @ cameras[0,:,:3] @ cameras[lens,:,:3].T @ np.linalg.inv(pixel_ks[lens])
         mapped = np.column_stack([target_uv,np.ones(len(target_uv))]) @ mapping.T
         forward = np.isfinite(mapped).all(1) & (mapped[:,2] > 1e-8)
         source = np.full((len(target_uv),2),np.nan)
         source[forward] = mapped[forward,:2]/mapped[forward,2:3]
-        long_valid,long_z = sample_surface(depth,source)
+        nearest_filled = 0
+        if exclusive_close:
+            long_valid,long_z,nearest_filled = sample_close_surface(depth,source)
+        else:
+            long_valid,long_z = sample_surface(depth,source)
         long_target_z = np.full(len(target_uv),np.nan)
         old_xyz = unproject(source[long_valid],long_z,long_k,cameras[0])
         _,long_target_z[long_valid] = project(old_xyz,cameras[lens],pixel_ks[lens])
@@ -297,6 +322,7 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         lens_stats = dict(points=len(new_points),sample_step=step,
                           geometry_source="close DA3 aligned to long" if own_depth else "long depth",
                           own_depth_pixels=own_used,exclusive_interior=exclusive_close,
+                          nearest_depth_fallback_pixels=nearest_filled,
                           rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
         stats[f"{label}_points"] = len(new_points)
@@ -525,6 +551,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     preview.mkdir(exist_ok=True)
     from .pointcloud_gpu import TorchPointRenderer, MIN_PIXEL_RADIUS, MAX_PIXEL_RADIUS
     coverage = {}
+    source_coverage = {}
     renderers = []
     try:
         for label,xyz,rgb in [("long",baseline,baseline_rgb),("mid",mid_points,mid_colors),
@@ -543,6 +570,19 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
             original,_ = renderers[0].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
             mid_render,_ = renderers[1].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
             fused,rendered_depth = renderers[2].render(e,k,view_hw,radius=POINT_RADIUS)
+            labels = renderers[2].source_map(view_hw)
+            palette = np.array([[0,0,0],[255,0,0],[0,255,0],[0,0,255]],np.uint8)
+            Image.fromarray(palette[labels+1]).save(preview/f"{stem}_sources.png")
+            vh,vw = view_hw
+            yy,xx = np.mgrid[:vh,:vw]
+            native_uv = np.column_stack([xx.ravel()*images[name].shape[1]/vw,
+                                        yy.ravel()*images[name].shape[0]/vh])
+            core = (_feather(native_uv,images[name].shape[:2]) >= 1-1e-6).reshape(vh,vw)
+            source_coverage[stem] = dict(
+                all_pixels={source:float((labels == index).mean()) for index,source in enumerate(images)},
+                core_pixels={source:float((labels[core] == index).mean()) if core.any() else 0.
+                             for index,source in enumerate(images)},
+                palette={"long.jpg":"red","mid.jpg":"green","close.jpg":"blue","uncovered":"black"})
             Image.fromarray(fused).save(preview/f"{stem}.png")
             Image.fromarray(original).save(preview/f"{stem}_long_only.png")
             Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
@@ -583,7 +623,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  video_zoom_center_uv=[video_hw[1]/2,video_hw[0]/2],
                  video_hw=list(video_hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
-                 intrinsics_render=render_ks.tolist(),coverage=coverage,
+                 intrinsics_render=render_ks.tolist(),coverage=coverage,preview_sources=source_coverage,
                  intrinsic_model=np.asarray(prediction.intrinsics[0]).tolist(),
                  depth_units="DA3 predicted depth and extrinsics, without Gaussian scale conversion")
     with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:

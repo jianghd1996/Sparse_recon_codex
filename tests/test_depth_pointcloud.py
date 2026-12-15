@@ -178,7 +178,7 @@ class DepthPointCloudTest(unittest.TestCase):
         result = pc.build_cloud(*self.scene(depth=depth,three_lenses=True))
         points,stats = result[2],result[4]
         self.assertTrue((np.isclose(points[:,2],2)|np.isclose(points[:,2],4)).all())
-        self.assertGreater(stats["rejected_close_samples"],0)
+        self.assertGreater(stats["lenses"]["close"]["nearest_depth_fallback_pixels"],0)
 
     def test_replacement_keeps_borders_missing_samples_and_different_depth_surfaces(self):
         points = np.array([[4.5,4.5,1.],[2.5,2.5,1.],[.1,5,1.],[5,5,2.]])
@@ -266,6 +266,7 @@ class DepthPointCloudTest(unittest.TestCase):
                 self.assertTrue((out/name).is_file(),name)
             for name in ["long","mid","close"]:
                 self.assertTrue((out/"preview"/f"{name}_compare.png").is_file())
+                self.assertTrue((out/"preview"/f"{name}_sources.png").is_file())
                 with Image.open(out/"preview"/f"{name}.png") as rendered:
                     self.assertEqual(rendered.size,images[name+".jpg"].shape[1::-1])
             self.assertFalse(stats["infer_gs"])

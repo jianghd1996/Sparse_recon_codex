@@ -77,6 +77,17 @@ class TorchPointRenderer:
         self.buffers.clear()
         self.pixel_grids.clear()
 
+    def source_map(self, image_hw):
+        """Source labels of the last render at this size; -1 denotes no coverage."""
+        import torch
+        h,w = map(int,image_hw)
+        if self.points is None or (h,w) not in self.buffers:
+            raise RuntimeError("Render the image before requesting its source map")
+        winner = self.buffers[h,w][1]
+        labels = (self.source_ids[winner.clamp_min(0)] if self.source_ids is not None and self.count
+                  else torch.zeros_like(winner))
+        return torch.where(winner >= 0,labels,-1).reshape(h,w).cpu().numpy().astype(np.int16)
+
     def _core_mask(self, region, extrinsic, intrinsic, image_hw, depth):
         """Project the actual candidate surface into the finer source's interior."""
         import torch

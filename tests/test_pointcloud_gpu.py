@@ -77,6 +77,9 @@ class PointGPURegressionTest(unittest.TestCase):
                     image,depth = renderer.render(e,target_k,(9,9))
                     np.testing.assert_array_equal(image[4,4],expected)
                     self.assertEqual(depth[4,4],2 if close_x == 0 else 1)
+                    labels = renderer.source_map((9,9))
+                    self.assertEqual(labels[4,4],2 if close_x == 0 else 0)
+                    self.assertEqual(labels[4,2],0)
                     # Feather border still uses the original nearest-Z rule.
                     np.testing.assert_array_equal(image[4,2],[255,0,0])
                 finally:

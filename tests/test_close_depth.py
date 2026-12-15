@@ -49,6 +49,14 @@ class CloseDepthTest(unittest.TestCase):
             np.testing.assert_allclose(reference,target,rtol=1e-5)
             self.assertTrue((Path(tmp)/'close_depth_alignment.json').exists())
 
+    def test_discontinuity_fallback_preserves_depth_edges_and_real_holes(self):
+        depth = np.array([[2.,4.,4.],[2.,4.,np.nan],[2.,4.,4.]])
+        uv = np.array([[.25,.25],[.75,.25],[1.75,.75],[-.1,0],[2.,2.]])
+        valid,z,filled = pc.sample_close_surface(depth,uv)
+        np.testing.assert_array_equal(valid,[True,True,False,False,True])
+        np.testing.assert_allclose(z,[2.,4.,4.])
+        self.assertEqual(filled,3)
+
     def test_depth_fallback_keeps_close_texture_exclusive(self):
         h,w = 32,40
         k = np.array([[32.,0,20],[0,32.,16],[0,0,1.]])
