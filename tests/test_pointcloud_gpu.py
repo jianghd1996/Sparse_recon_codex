@@ -15,6 +15,49 @@ gpu = importlib.import_module("depth_anything_3.utils.pointcloud_gpu")
 
 
 class PointGPURegressionTest(unittest.TestCase):
+    def test_fine_region_prevents_coarse_disk_leak_but_preserves_real_foreground(self):
+        target_k = np.array([[2.,0,4],[0,2.,4],[0,0,1]],np.float32)
+        source_k = np.array([[2.,0,2],[0,2.,2],[0,0,1]],np.float32)
+        e = np.eye(4,dtype=np.float32)[:3]
+        colors = np.array([[255,0,0],[0,0,255]],np.uint8)
+        regions = {2:dict(extrinsic=e,intrinsic=source_k,image_hw=(5,5),feather_fraction=.08)}
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            # Coarse point center is outside the finer camera's interior, but its
+            # large disk reaches the center. Close is only 0.1% farther away.
+            points = np.array([[-2.,0,2.],[0,0,2.002]],np.float32)
+            renderer = gpu.TorchPointRenderer(points,colors,device=device,chunk_size=1,
+                world_radii=np.array([5.,5.],np.float32),source_ids=np.array([0,2]),
+                replacement_regions=regions,replacement_depth_tolerance=.01)
+            try:
+                image,depth = renderer.render(e,target_k,(9,9))
+                np.testing.assert_array_equal(image[4,4],[0,0,255])
+                self.assertAlmostEqual(depth[4,4],2.002,places=5)
+                np.testing.assert_array_equal(image[4,2],[255,0,0])  # boundary band
+            finally:
+                renderer.close()
+            # A truly closer surface is not replaced by a background detail layer.
+            points = np.array([[0,0,1.],[0,0,2.002]],np.float32)
+            renderer = gpu.TorchPointRenderer(points,colors,device=device,
+                world_radii=np.array([5.,5.],np.float32),source_ids=np.array([0,2]),
+                replacement_regions=regions)
+            try:
+                image,depth = renderer.render(e,target_k,(9,9))
+                np.testing.assert_array_equal(image[4,4],[255,0,0])
+                self.assertEqual(depth[4,4],1)
+            finally:
+                renderer.close()
+            # No fine coverage: coarse splats must remain available as fallback.
+            points = np.array([[0,0,2.],[100,0,2.002]],np.float32)
+            renderer = gpu.TorchPointRenderer(points,colors,device=device,
+                world_radii=np.array([5.,5.],np.float32),source_ids=np.array([0,2]),
+                replacement_regions=regions)
+            try:
+                image,_ = renderer.render(e,target_k,(9,9))
+                np.testing.assert_array_equal(image[4,4],[255,0,0])
+            finally:
+                renderer.close()
+
     def test_world_sized_points_grow_with_focal_length_and_camera_approach(self):
         points = np.array([[0,0,10]],np.float32)
         colors = np.array([[255,0,0]],np.uint8)

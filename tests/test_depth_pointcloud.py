@@ -145,8 +145,14 @@ class DepthPointCloudTest(unittest.TestCase):
         self.assertTrue((radii["close"] > 0).all())
         self.assertGreater(stats["mid_points"],0)
         self.assertGreater(stats["close_points"],0)
-        self.assertEqual(stats["total_points"],len(baseline)+stats["mid_points"]+stats["close_points"])
-        self.assertEqual(len(mid_points),len(baseline)+stats["mid_points"])
+        self.assertGreater(stats["removed_mid_coarse_points"],0)
+        self.assertGreater(stats["removed_close_coarse_points"],0)
+        self.assertEqual(stats["total_points"],len(baseline)+stats["mid_points"]+stats["close_points"]
+                         -stats["removed_mid_coarse_points"]-stats["removed_close_coarse_points"])
+        self.assertEqual(len(mid_points),len(baseline)+stats["mid_points"]-stats["removed_mid_coarse_points"])
+        source_ids = stages["_source_ids"]["close"]
+        old_uv,_ = pc.project(points[source_ids < 2],scene[2][2],scene[3][2])
+        self.assertFalse((pc._feather(old_uv,scene[4]["close.jpg"].shape[:2]) >= 1-1e-6).any())
         self.assertTrue((mid_colors == [0,0,255]).all(1).any())
         self.assertFalse((mid_colors == [0,255,0]).all(1).any())
         self.assertTrue((colors == [0,255,0]).all(1).any())
@@ -165,6 +171,16 @@ class DepthPointCloudTest(unittest.TestCase):
         points,stats = result[2],result[4]
         self.assertTrue((np.isclose(points[:,2],2)|np.isclose(points[:,2],4)).all())
         self.assertGreater(stats["rejected_close_samples"],0)
+
+    def test_replacement_keeps_borders_missing_samples_and_different_depth_surfaces(self):
+        points = np.array([[4.5,4.5,1.],[2.5,2.5,1.],[.1,5,1.],[5,5,2.]])
+        depth = np.ones((5,5))
+        depth[2,2] = np.inf
+        remove = pc.replacement_mask(points,np.eye(4)[:3],np.eye(3),(10,10),(5,5),2,depth)
+        np.testing.assert_array_equal(remove,[False,True,False,False])
+        remove = pc.replacement_mask(points,np.eye(4)[:3],np.eye(3),(10,10),(5,5),2,
+                                      np.full((5,5),np.inf))
+        self.assertFalse(remove.any())
 
     def test_invalid_depth_is_excluded_and_discontinuities_not_interpolated(self):
         depth,k,cameras,ks,images = self.scene()

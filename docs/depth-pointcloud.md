@@ -194,3 +194,37 @@ XYZRGB PLY. The PLY itself does not gain Gaussian fields or opacity.
 Image-space reprojection with alpha blending is a separate proposed preview;
 it is not enabled in this version. This version completes the perspective-scaled
 point-cloud renderer first.
+
+
+## Region replacement instead of coarse/fine overlap
+
+The current point cloud replaces valid interior coverage sequentially: mid over
+long, then close over long/mid. For each coarse point, project into the finer
+source and check that it is inside the full-weight interior, a valid fine sample
+covers its sampling cell, and their camera-space depths agree within
+`REPLACEMENT_DEPTH_TOLERANCE=0.01` (1%). Only then remove it from the exported
+point cloud. Unsupported cells, depth discontinuities, clearly different surfaces
+and the feather band retain their existing points. New samples are inserted at
+the same long-derived surface positions.
+
+The border band keeps the existing RGB smoothstep blending; new close points
+blend into the already-composed mid color. Ordinary XYZRGB PLY has no alpha field;
+this version bakes blended RGB rather than accumulating transparent point layers.
+
+Center removal alone cannot stop a large coarse disk outside the region from
+reaching inward. The GPU renderer therefore retains nearest-depth buffers per
+source. In a finer source's interior, the finer covered surface wins only when
+its depth is within 1% of the globally nearest surface. Its own nearest depth
+still wins within that source. A genuinely closer foreground surface remains
+visible; if no finer footprint covers the pixel, ordinary nearest-Z fallback
+remains available. The feather band also uses nearest-Z and the preblended RGB.
+
+The ordinary PLY itself contains fewer coarse points. `point_source_ids.npy`
+records retained point provenance (0=long, 1=mid, 2=close), aligned with
+`long_mid_close.ply` and `point_world_radii.npy`. Stats include per-stage
+`removed_*_coarse_points`, `retained_by_source`, native input dimensions and the
+replacement tolerance. `*_points` counts added candidates; total count now equals
+original long points + added mid/close points - removed coarse points.
+
+The original long-only cloud and the intermediate long+mid cloud remain separate
+for comparison. No additional geometry prediction or 3DGS optimization is added.

@@ -17,6 +17,7 @@ MAX_RELATIVE_DEPTH_JUMP = 0.05
 POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
 VIDEO_SLOWDOWN = 2.0  # preserve FPS, increase sampled frames along the same camera path
 WORLD_RADIUS_SCALE = 1.25
+REPLACEMENT_DEPTH_TOLERANCE = 0.01
 
 
 def fit_render_hw(image_hw):
@@ -159,6 +160,26 @@ def _paint(points, colors, camera, intrinsic, image):
     return output
 
 
+def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sample_depth):
+    """Remove coarse centers only in the interior of valid fine-sample coverage."""
+    mask = np.zeros(len(points),dtype=bool)
+    if not len(points) or not np.isfinite(sample_depth).any():
+        return mask
+    uv,z = project(points,camera,intrinsic)
+    sh,sw = sampling_hw
+    valid = (np.isfinite(uv).all(1)&np.isfinite(z)&(z > 0)&
+             (_feather(uv,image_hw) >= 1-1e-6))
+    ids = np.flatnonzero(valid)
+    grid = np.rint((uv[ids]-(step/2-.5))/step).astype(np.int64)
+    inside = (grid[:,0] >= 0)&(grid[:,0] < sw)&(grid[:,1] >= 0)&(grid[:,1] < sh)
+    ids,grid = ids[inside],grid[inside]
+    fine_z = sample_depth[grid[:,1],grid[:,0]]
+    same_surface = (np.isfinite(fine_z)&(fine_z > 0)&
+                    (abs(z[ids]-fine_z) <= REPLACEMENT_DEPTH_TOLERANCE*fine_z))
+    mask[ids[same_surface]] = True
+    return mask
+
+
 def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
     """Pixel-colored surface samples in long -> mid -> close priority order."""
     names = list(images)
@@ -178,7 +199,10 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
     points,colors = baseline.copy(),original_colors.copy()
     radii = (WORLD_RADIUS_SCALE*depth.ravel()[valid] /
              np.sqrt(abs(long_k[0,0]*long_k[1,1]))).astype(np.float32)
-    stages = {"_world_radii":{"long":radii}}
+    source_ids = np.zeros(len(baseline),np.uint8)
+    regions = {}
+    stages = {"_world_radii":{"long":radii},"_source_ids":{"long":source_ids},
+              "_regions":{"long":{}}}
     stats = dict(long_points=len(baseline),invalid_long_depth=int((~valid).sum()),
                  point_radius=POINT_RADIUS,lenses={})
     for lens,name in enumerate(names[1:],start=1):
@@ -199,6 +223,12 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         target_uv,source = target_uv[valid_lens],source[valid_lens]
         new_points = unproject(source,lens_z,long_k,cameras[0]).astype(np.float32)
         _,target_z = project(new_points,cameras[lens],pixel_ks[lens])
+        support_depth = np.full(yy.size,np.inf)
+        support_depth[valid_lens] = target_z
+        remove = replacement_mask(points,cameras[lens],pixel_ks[lens],(mh,mw),
+                                  yy.shape,step,support_depth.reshape(yy.shape))
+        removed = int(remove.sum())
+        points,colors,radii,source_ids = [value[~remove] for value in (points,colors,radii,source_ids)]
         new_radii = (WORLD_RADIUS_SCALE*step*target_z /
                      np.sqrt(abs(pixel_ks[lens,0,0]*pixel_ks[lens,1,1]))).astype(np.float32)
         new_colors = _sample(images["long.jpg"],source*[long_hw[1]/w,long_hw[0]/h])
@@ -211,17 +241,26 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         points = np.concatenate([points,new_points])
         colors = np.concatenate([colors,new_colors])
         radii = np.concatenate([radii,new_radii])
+        source_ids = np.concatenate([source_ids,np.full(len(new_points),lens,np.uint8)])
+        regions[lens] = dict(extrinsic=cameras[lens],intrinsic=pixel_ks[lens],image_hw=(mh,mw),
+                             feather_fraction=FEATHER_FRACTION)
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
-                          rejected_samples=int((~valid_lens).sum()))
+                          rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
         stats[f"{label}_points"] = len(new_points)
         stats[f"{label}_sample_step"] = step
         stats[f"rejected_{label}_samples"] = lens_stats["rejected_samples"]
+        stats[f"removed_{label}_coarse_points"] = removed
+        print(f"[Point-cloud replacement] {name}: removed={removed}, added={len(new_points)}, "
+              f"retained={len(points)}",flush=True)
         if return_stages:
             stages[label] = (points, np.rint(np.clip(colors,0,1)*255).astype(np.uint8))
             stages["_world_radii"][label] = radii
+            stages["_source_ids"][label] = source_ids
+            stages["_regions"][label] = regions.copy()
     stats["total_points"] = len(points)
+    stats["retained_by_source"] = {name:int((source_ids == i).sum()) for i,name in enumerate(names)}
     rgb = np.rint(np.clip(colors,0,1)*255).astype(np.uint8)
     original_rgb = np.rint(np.clip(original_colors,0,1)*255).astype(np.uint8)
     result = (baseline,original_rgb,points,rgb,stats)
@@ -388,6 +427,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     save_xyzrgb(mid_points,mid_colors,output_dir/"long_mid.ply")
     save_xyzrgb(points,colors,output_dir/"long_mid_close.ply")
     np.save(output_dir/"point_world_radii.npy",stages["_world_radii"]["close"])
+    np.save(output_dir/"point_source_ids.npy",stages["_source_ids"]["close"])
     np.save(output_dir/"long_depth.npy",model_depth)
     np.save(output_dir/"long_depth_native.npy",depth)
     valid = np.isfinite(depth)&(depth > 0)
@@ -405,7 +445,10 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
         for label,xyz,rgb in [("long",baseline,baseline_rgb),("mid",mid_points,mid_colors),
                               ("close",points,colors)]:
             renderers.append(TorchPointRenderer(xyz,rgb,device=render_device,
-                                                world_radii=stages["_world_radii"][label]))
+                                                world_radii=stages["_world_radii"][label],
+                                                source_ids=stages["_source_ids"][label],
+                                                replacement_regions=stages["_regions"][label],
+                                                replacement_depth_tolerance=REPLACEMENT_DEPTH_TOLERANCE))
         actual_render_device = str(renderers[-1].device)
         print(f"[Point-cloud render] device={actual_render_device}; resident scenes="
               f"{[renderer.count for renderer in renderers]}",flush=True)
@@ -443,6 +486,9 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
         for renderer in renderers:
             renderer.close()
     stats.update(status="ok",render_backend="torch_scatter",render_device=actual_render_device,infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
+                 input_hw={name:list(image.shape[:2]) for name,image in images.items()},
+                 replacement_depth_tolerance=REPLACEMENT_DEPTH_TOLERANCE,
+                 replacement_feather_fraction=FEATHER_FRACTION,
                  point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},

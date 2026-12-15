@@ -7,13 +7,16 @@ MAX_PIXEL_RADIUS = 8.0
 
 
 class TorchPointRenderer:
-    """Project once per chunk, reduce nearest Z, then choose the last equal-Z point.
+    """Rasterize point layers, with optional valid-region replacement priority.
 
     CUDA is required by default. An explicit CPU device is supported for numerical
     regression tests only; production never silently falls back to CPU rendering.
+    Finer sources own their interiors only within the same-surface depth tolerance;
+    real foreground and pixels without finer coverage retain nearest-Z behavior.
     """
     def __init__(self, points, colors, device=None, chunk_size=PROJECTION_CHUNK_SIZE,
-                 world_radii=None):
+                 world_radii=None, source_ids=None, replacement_regions=None,
+                 replacement_depth_tolerance=0.01):
         import torch
 
         if device is None:
@@ -39,13 +42,67 @@ class TorchPointRenderer:
         else:
             self.world_radii = None
         self.count = len(points)
+        if replacement_depth_tolerance < 0:
+            raise ValueError("Replacement depth tolerance must be nonnegative")
+        self.replacement_depth_tolerance = replacement_depth_tolerance
+        self.layer_count = 1
+        self.source_ids = None
+        if source_ids is not None:
+            labels = np.asarray(source_ids,dtype=np.int64).reshape(-1)
+            if len(labels) != len(points) or (labels < 0).any():
+                raise ValueError("Expected one nonnegative source label per point")
+            self.layer_count = max(1,int(labels.max())+1) if len(labels) else 1
+            self.source_ids = torch.as_tensor(labels,device=device,dtype=torch.int64)
+        self.replacement_regions = {}
+        for label,region in (replacement_regions or {}).items():
+            if self.source_ids is None:
+                raise ValueError("Replacement regions require source labels")
+            label = int(label)
+            self.layer_count = max(self.layer_count,label+1)
+            self.replacement_regions[label] = dict(
+                extrinsic=torch.as_tensor(region["extrinsic"],device=device,dtype=torch.float32),
+                intrinsic=torch.as_tensor(region["intrinsic"],device=device,dtype=torch.float32),
+                image_hw=region["image_hw"],feather_fraction=region["feather_fraction"])
         self.chunk_size = chunk_size
         self.buffers = {}
+        self.pixel_grids = {}
 
     def close(self):
         self.points,self.colors = None,None
         self.world_radii = None
+        self.source_ids = None
+        self.replacement_regions.clear()
         self.buffers.clear()
+        self.pixel_grids.clear()
+
+    def _core_mask(self, region, extrinsic, intrinsic, image_hw, depth):
+        """Project the actual candidate surface into the finer source's interior."""
+        import torch
+
+        h,w = image_hw
+        if (h,w) not in self.pixel_grids:
+            flat = torch.arange(h*w,device=self.device,dtype=torch.int64)
+            self.pixel_grids[h,w] = ((flat%w).float(),(flat//w).float())
+        u,v = self.pixel_grids[h,w]
+        inv = torch.linalg.inv(intrinsic)
+        z = torch.where(torch.isfinite(depth),depth,0)
+        x = (inv[0,0]*u+inv[0,1]*v+inv[0,2])*z
+        y = (inv[1,0]*u+inv[1,1]*v+inv[1,2])*z
+        source_e = region["extrinsic"]
+        relative_r = source_e[:3,:3]@extrinsic[:3,:3].T
+        relative_t = source_e[:3,3]-relative_r@extrinsic[:3,3]
+        sx = relative_r[0,0]*x+relative_r[0,1]*y+relative_r[0,2]*z+relative_t[0]
+        sy = relative_r[1,0]*x+relative_r[1,1]*y+relative_r[1,2]*z+relative_t[1]
+        sz = relative_r[2,0]*x+relative_r[2,1]*y+relative_r[2,2]*z+relative_t[2]
+        k = region["intrinsic"]
+        denominator = k[2,0]*sx+k[2,1]*sy+k[2,2]*sz
+        source_u = (k[0,0]*sx+k[0,1]*sy+k[0,2]*sz)/denominator
+        source_v = (k[1,0]*sx+k[1,1]*sy+k[1,2]*sz)/denominator
+        sh,sw = region["image_hw"]
+        margin = max(1.,region["feather_fraction"]*min(sh,sw))
+        return (torch.isfinite(depth)&(sz > 1e-6)&torch.isfinite(source_u)&torch.isfinite(source_v)&
+                (source_u >= margin)&(source_u <= sw-1-margin)&
+                (source_v >= margin)&(source_v <= sh-1-margin))
 
     def render(self, extrinsic, intrinsic, image_hw, radius=1, download_depth=True):
         import torch
@@ -62,10 +119,11 @@ class TorchPointRenderer:
             k = torch.as_tensor(intrinsic,device=self.device,dtype=torch.float32)
             if (h,w) not in self.buffers:
                 self.buffers[h,w] = (
-                    torch.empty(h*w,device=self.device,dtype=torch.float32),
+                    torch.empty((self.layer_count,h*w),device=self.device,dtype=torch.float32),
                     torch.empty(h*w,device=self.device,dtype=torch.int64))
-            zbuffer,winner = self.buffers[h,w]
-            zbuffer.fill_(float("inf"))
+            layer_depths,winner = self.buffers[h,w]
+            layer_depths.fill_(float("inf"))
+            flattened_depth = layer_depths.reshape(-1)
             winner.fill_(-1)
             chunks = []
             boundary = MAX_PIXEL_RADIUS if self.world_radii is not None else radius
@@ -105,6 +163,7 @@ class TorchPointRenderer:
                                        u[ids[group]]-px[group],v[ids[group]]-py[group],screen[group]))
                 chunks.extend(groups)
             for px,py,depths,point_ids,bound,sub_u,sub_v,screen in chunks:
+                layers = self.source_ids[point_ids] if self.source_ids is not None else None
                 for dx,dy in offsets(bound):
                     sx,sy = px+dx,py+dy
                     inside = (sx >= 0)&(sx < w)&(sy >= 0)&(sy < h)
@@ -112,8 +171,19 @@ class TorchPointRenderer:
                         inside = inside & ((dx-sub_u).square()+(dy-sub_v).square() <= screen.square())
                     flat = (sy*w+sx).clamp(0,h*w-1)
                     values = torch.where(inside,depths,float("inf"))
-                    zbuffer.scatter_reduce_(0,flat,values,reduce="amin",include_self=True)
+                    depth_index = flat if layers is None else flat+layers*h*w
+                    flattened_depth.scatter_reduce_(0,depth_index,values,reduce="amin",include_self=True)
+            global_depth = layer_depths.min(dim=0).values
+            zbuffer = global_depth.clone() if self.replacement_regions else global_depth
+            preferred = torch.full((h*w,),-1,device=self.device,dtype=torch.int64)
+            for layer,region in sorted(self.replacement_regions.items()):
+                candidate = layer_depths[layer]
+                core = self._core_mask(region,e,k,(h,w),candidate)
+                eligible = core & (candidate <= global_depth*(1+self.replacement_depth_tolerance))
+                preferred[eligible] = layer
+                zbuffer[eligible] = candidate[eligible]
             for px,py,depths,point_ids,bound,sub_u,sub_v,screen in chunks:
+                layers = self.source_ids[point_ids] if self.source_ids is not None else None
                 for dx,dy in offsets(bound):
                     sx,sy = px+dx,py+dy
                     inside = (sx >= 0)&(sx < w)&(sy >= 0)&(sy < h)
@@ -121,6 +191,8 @@ class TorchPointRenderer:
                         inside = inside & ((dx-sub_u).square()+(dy-sub_v).square() <= screen.square())
                     flat = (sy*w+sx).clamp(0,h*w-1)
                     nearest = inside & (depths == zbuffer[flat])
+                    if layers is not None:
+                        nearest = nearest & ((preferred[flat] < 0)|(layers == preferred[flat]))
                     values = torch.where(nearest,point_ids,-1)
                     winner.scatter_reduce_(0,flat,values,reduce="amax",include_self=True)
             if self.count:
