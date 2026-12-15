@@ -254,8 +254,9 @@ class DepthPointCloudTest(unittest.TestCase):
                 Image.fromarray(image).save(path)
                 paths.append(str(path))
             with patch.object(pc,"match_lens",side_effect=match):
-                stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5,
-                                                render_device="cpu")
+                stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5,render_device="cpu",
+                                                close_prediction=SimpleNamespace(
+                                                    depth=np.full((1,24,32),2.),intrinsics=k[None]))
             out = Path(temp)/"output"
             for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth_native.npy","long_depth.png",
                          "long_to_close.mp4","long_to_close.json","pointcloud_stats.json"]:
@@ -287,6 +288,12 @@ class DepthPointCloudTest(unittest.TestCase):
             self.assertEqual(stats["depth_hw"],list(depth.shape))
             self.assertEqual(stats["native_depth_hw"],[64,80])
             self.assertEqual(stats["video_frames"],9)
+            self.assertEqual(stats["close_depth_alignment"]["status"],"aligned")
+            self.assertAlmostEqual(stats["close_depth_alignment"]["scale"],2.)
+            self.assertEqual(stats["close_sample_step"],1)
+            for artifact in ["close_depth.npy","close_depth_native.npy","close_depth_aligned.npy",
+                             "close_depth_alignment.json","close_depth_compare.png"]:
+                self.assertTrue((out/artifact).is_file(),artifact)
             camera_path = json.loads((out/"long_to_close.json").read_text())
             native_k = pc.resize_intrinsics(k,depth.shape,(64,80))
             video_k = pc.resize_intrinsics(native_k,(64,80),stats["video_hw"])

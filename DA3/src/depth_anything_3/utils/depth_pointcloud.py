@@ -191,7 +191,7 @@ def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sam
     return mask
 
 
-def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
+def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, close_depth=None):
     """Pixel-colored surface samples in long -> mid -> close priority order."""
     names = list(images)
     if names[0] != "long.jpg" or len(names) != len(cameras) or len(names) != len(pixel_ks):
@@ -221,28 +221,57 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         mh,mw = image.shape[:2]
         colors = _paint(points,colors,cameras[lens],pixel_ks[lens],image)
         budget = MAX_CLOSE_POINTS if name == "close.jpg" else MAX_MID_POINTS
-        step = max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
-        yy,xx = np.meshgrid(np.arange(step/2-.5,mh-1,step),
-                            np.arange(step/2-.5,mw-1,step),indexing="ij")
+        own_depth = close_depth is not None and name == "close.jpg"
+        step = 1 if own_depth else max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
+        yy,xx = np.meshgrid(np.arange(step/2-.5,mh if own_depth else mh-1,step),
+                            np.arange(step/2-.5,mw if own_depth else mw-1,step),indexing="ij")
         target_uv = np.column_stack([xx.ravel(),yy.ravel()])
         mapping = long_k @ cameras[0,:,:3] @ cameras[lens,:,:3].T @ np.linalg.inv(pixel_ks[lens])
         mapped = np.column_stack([target_uv,np.ones(len(target_uv))]) @ mapping.T
         forward = np.isfinite(mapped).all(1) & (mapped[:,2] > 1e-8)
         source = np.full((len(target_uv),2),np.nan)
         source[forward] = mapped[forward,:2]/mapped[forward,2:3]
-        valid_lens,lens_z = sample_surface(depth,source)
-        target_uv,source = target_uv[valid_lens],source[valid_lens]
-        new_points = unproject(source,lens_z,long_k,cameras[0]).astype(np.float32)
+        long_valid,long_z = sample_surface(depth,source)
+        long_target_z = np.full(len(target_uv),np.nan)
+        old_xyz = unproject(source[long_valid],long_z,long_k,cameras[0])
+        _,long_target_z[long_valid] = project(old_xyz,cameras[lens],pixel_ks[lens])
+        if own_depth:
+            if np.shape(close_depth) != (mh,mw):
+                raise ValueError("Aligned close depth must match native close image size")
+            own_z = np.asarray(close_depth)[target_uv[:,1].astype(int),target_uv[:,0].astype(int)]
+            own_valid = np.isfinite(own_z)&(own_z > 0)
+            blend = _feather(target_uv,(mh,mw))
+            # Missing close depth falls back to long. Missing long is filled only
+            # in the close interior, where no geometric edge transition is needed.
+            target_z_all = long_target_z.copy()
+            both = long_valid&own_valid
+            target_z_all[both] = ((1-blend[both])*long_target_z[both]+
+                                  blend[both]*own_z[both])
+            fill = ~long_valid&own_valid&(blend >= 1-1e-6)
+            target_z_all[fill] = own_z[fill]
+            valid_lens = np.isfinite(target_z_all)&(target_z_all > 0)
+            new_points = unproject(target_uv[valid_lens],target_z_all[valid_lens],
+                                   pixel_ks[lens],cameras[lens]).astype(np.float32)
+            own_used = int((both&(blend > 0)|fill).sum())
+        else:
+            valid_lens = long_valid
+            new_points = old_xyz.astype(np.float32)
+            own_used = 0
         _,target_z = project(new_points,cameras[lens],pixel_ks[lens])
-        support_depth = np.full(yy.size,np.inf)
-        support_depth[valid_lens] = target_z
+        # Remove the old long-based surface using its original depth, rather than
+        # the changed close depth (otherwise a legitimate refinement leaves two layers).
+        support_depth = np.where(valid_lens,long_target_z,np.inf)
         remove = replacement_mask(points,cameras[lens],pixel_ks[lens],(mh,mw),
                                   yy.shape,step,support_depth.reshape(yy.shape))
+        target_uv,source = target_uv[valid_lens],source[valid_lens]
+        supported_long = long_valid[valid_lens]
         removed = int(remove.sum())
         points,colors,radii,source_ids = [value[~remove] for value in (points,colors,radii,source_ids)]
         new_radii = (WORLD_RADIUS_SCALE*step*target_z /
                      np.sqrt(abs(pixel_ks[lens,0,0]*pixel_ks[lens,1,1]))).astype(np.float32)
-        new_colors = _sample(images["long.jpg"],source*[long_hw[1]/w,long_hw[0]/h])
+        new_colors = _sample(image,target_uv)
+        new_colors[supported_long] = _sample(images["long.jpg"],
+            source[supported_long]*[long_hw[1]/w,long_hw[0]/h])
         # Border colors inherit the previous lenses, not raw long RGB; otherwise
         # close's feather boundary would reintroduce a long-colored seam over mid.
         for previous in range(1,lens):
@@ -257,6 +286,8 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
                              feather_fraction=FEATHER_FRACTION)
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
+                          geometry_source="close DA3 aligned to long" if own_depth else "long depth",
+                          own_depth_pixels=own_used,
                           rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
         stats[f"{label}_points"] = len(new_points)
@@ -422,7 +453,8 @@ def save_zoom_video(points, colors, cameras, intrinsics, image_hw, path, frame_c
           f"CPU encode={encode_seconds:.3f}s",flush=True)
 
 
-def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, render_device=None):
+def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, render_device=None,
+                         close_prediction=None):
     names = ("long.jpg","mid.jpg","close.jpg")
     selected = select_lens_images(image_paths,active_names=names)
     by_name = {Path(path).name:path for path in selected}
@@ -450,13 +482,20 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     render_hws = {name:fit_render_hw(image.shape[:2]) for name,image in images.items()}
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],render_hws[name])
                           for name,k in zip(images,pixel_ks)])
+    aligned_close = None
+    close_depth_stats = dict(status="not_provided")
+    if close_prediction is not None:
+        from .close_depth import prepare_close_depth
+        aligned_close,close_depth_stats = prepare_close_depth(
+            close_prediction,images["close.jpg"].shape[:2],depth,long_k,
+            cameras,pixel_ks[-1],output_dir)
     # Use original close colors; keep lighting fitting disabled.
     lighting_stats = dict(status="disabled",reference="long.jpg",target="close.jpg")
     (output_dir/"close_lighting_adjusted.png").unlink(missing_ok=True)
     with open(output_dir/"lighting_alignment.json","w",encoding="utf-8") as file:
         json.dump(lighting_stats,file,indent=2)
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
-        depth,long_k,cameras,pixel_ks,images,return_stages=True)
+        depth,long_k,cameras,pixel_ks,images,return_stages=True,close_depth=aligned_close)
     mid_points,mid_colors = stages["mid"]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
@@ -529,7 +568,8 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},
-                 lighting_alignment=lighting_stats,video_end_zoom=VIDEO_END_ZOOM,
+                 lighting_alignment=lighting_stats,close_depth_alignment=close_depth_stats,
+                 video_end_zoom=VIDEO_END_ZOOM,
                  video_focus_close_uv=[images["close.jpg"].shape[1]/2,images["close.jpg"].shape[0]/2],
                  video_zoom_center_uv=[video_hw[1]/2,video_hw[0]/2],
                  video_hw=list(video_hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,

@@ -373,6 +373,7 @@ class run_DA3(object):
              if path.suffix.lower() in {".jpg", ".jpeg", ".png"}],
             active_names=("long.jpg","mid.jpg","close.jpg"))
         long_image = next(path for path in images if Path(path).name == "long.jpg")
+        close_image = next(path for path in images if Path(path).name == "close.jpg")
         start = time.perf_counter()
         self.model.to(device=self.device)
         try:
@@ -381,6 +382,14 @@ class run_DA3(object):
                 use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
             if isinstance(prediction, tuple):
                 prediction = prediction[0]
+            logger.info(f"DA3 long depth + load: {time.perf_counter()-start:.2f}s")
+            close_start = time.perf_counter()
+            close_prediction = self.model.inference(
+                [close_image], infer_gs=False, export_dir=None, export_format="mini_npz",
+                use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
+            if isinstance(close_prediction, tuple):
+                close_prediction = close_prediction[0]
+            logger.info(f"DA3 independent close depth: {time.perf_counter()-close_start:.2f}s")
         finally:
             self.model.to("cpu")
             gc.collect()
@@ -388,7 +397,8 @@ class run_DA3(object):
         logger.info(f"DA3 depth-only inference: {time.perf_counter()-start:.2f}s")
         start = time.perf_counter()
         stats = run_depth_pointcloud(prediction, images, args.gs_render_path,
-                                     frame_count=args.view_num,render_device=self.device)
+                                     frame_count=args.view_num,render_device=self.device,
+                                     close_prediction=close_prediction)
         logger.info(f"Depth point-cloud export/render: {time.perf_counter()-start:.2f}s; "
                     f"long={stats['long_points']}, mid={stats['mid_points']}, close={stats['close_points']}, "
                     f"total={stats['total_points']}, coverage={stats['coverage']}")

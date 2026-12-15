@@ -287,9 +287,11 @@ class LongGeometryTest(unittest.TestCase):
         calls = {}
         prediction = SimpleNamespace(depth=np.ones((1,8,10)))  # intentionally no Gaussians
         def forward(images, **kwargs):
-            calls["forward"] = images,kwargs
+            calls.setdefault("forwards",[]).append((images,kwargs))
+            calls.setdefault("forward",(images,kwargs))
             return prediction,None
-        def pointcloud(pred,images,directory,frame_count,render_device=None):
+        def pointcloud(pred,images,directory,frame_count,render_device=None,close_prediction=None):
+            calls["close_prediction"] = close_prediction
             calls["pointcloud"] = pred,images,directory,frame_count
             return dict(total_points=80,long_points=80,mid_points=0,close_points=0,coverage={})
         modules = {name:ModuleType(name) for name in [
@@ -308,6 +310,10 @@ class LongGeometryTest(unittest.TestCase):
             args = SimpleNamespace(data_path=temp,gs_render_path=temp,view_num=5)
             result = scope["infer"](SimpleNamespace(model=model,device="cpu"),args)
         self.assertIsNone(result)
+        self.assertEqual([[Path(p).name for p in item[0]] for item in calls["forwards"]],
+                         [["long.jpg"],["close.jpg"]])
+        self.assertIs(calls["close_prediction"],prediction)
+        self.assertFalse(calls["forwards"][1][1]["infer_gs"])
         self.assertEqual([Path(path).name for path in calls["forward"][0]],["long.jpg"])
         self.assertFalse(calls["forward"][1]["infer_gs"])
         self.assertIsNone(calls["forward"][1]["export_dir"])
