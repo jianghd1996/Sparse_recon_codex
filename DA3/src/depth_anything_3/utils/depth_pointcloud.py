@@ -18,6 +18,7 @@ POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
 VIDEO_SLOWDOWN = 2.0  # preserve FPS, increase sampled frames along the same camera path
 WORLD_RADIUS_SCALE = 1.25
 REPLACEMENT_DEPTH_TOLERANCE = 0.01
+VIDEO_END_ZOOM = 1.25  # endpoint focal length relative to close; 1.0 restores close FOV
 
 
 def fit_render_hw(image_hw):
@@ -330,6 +331,16 @@ def render_points(points, colors, extrinsic, intrinsic, image_hw, radius=POINT_R
     return rgb.reshape(h,w,3),zbuffer.reshape(h,w)
 
 
+def extend_zoom_endpoint(intrinsics, factor=None):
+    """Extend optical zoom beyond close while retaining its principal point/pose."""
+    factor = VIDEO_END_ZOOM if factor is None else float(factor)
+    if not np.isfinite(factor) or factor <= 0:
+        raise ValueError("Endpoint zoom must be positive and finite")
+    result = np.asarray(intrinsics).copy()
+    result[-1,:2,:2] *= factor
+    return result
+
+
 def zoom_path(cameras, intrinsics, frame_count):
     if frame_count < 2:
         raise ValueError("At least two zoom frames are required")
@@ -418,8 +429,11 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     render_hws = {name:fit_render_hw(image.shape[:2]) for name,image in images.items()}
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],render_hws[name])
                           for name,k in zip(images,pixel_ks)])
+    from .color_alignment import align_close_lighting
+    fusion_images,lighting_stats = align_close_lighting(
+        images,cameras,pixel_ks,alignment,output_dir)
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
-        depth,long_k,cameras,pixel_ks,images,return_stages=True)
+        depth,long_k,cameras,pixel_ks,fusion_images,return_stages=True)
     mid_points,mid_colors = stages["mid"]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
@@ -477,6 +491,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
         video_hw = fit_render_hw(hw)
         video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],video_hw)
                              for name,k in zip(images,pixel_ks)])
+        video_ks = extend_zoom_endpoint(video_ks)
         if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
             raise ValueError("Video requires at least two baseline frames and positive slowdown")
         video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
@@ -492,6 +507,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},
+                 lighting_alignment=lighting_stats,video_end_zoom=VIDEO_END_ZOOM,
                  video_hw=list(video_hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
                  intrinsics_render=render_ks.tolist(),coverage=coverage,

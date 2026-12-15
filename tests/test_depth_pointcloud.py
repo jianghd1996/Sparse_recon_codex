@@ -282,7 +282,7 @@ class DepthPointCloudTest(unittest.TestCase):
             camera_path = json.loads((out/"long_to_close.json").read_text())
             native_k = pc.resize_intrinsics(k,depth.shape,(64,80))
             np.testing.assert_allclose(camera_path["intrinsics"][0],native_k)
-            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],native_k[:2,:2]*4)
+            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],native_k[:2,:2]*4*pc.VIDEO_END_ZOOM)
 
 
 if __name__ == "__main__":
