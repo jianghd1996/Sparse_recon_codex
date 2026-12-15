@@ -8,6 +8,7 @@ import pycolmap
 import gc
 import trimesh
 import time
+import copy
 
 
 def _build_pycolmap_intri(fidx, intrinsics, camera_type, extra_params=None):
@@ -389,10 +390,25 @@ class run_DA3(object):
         # Local DA3 revisions return either Prediction or (Prediction, render_result).
         if isinstance(prediction, tuple):
             prediction = prediction[0]
+        # Rendering only needs the prediction; release the DA3 model's GPU memory.
+        self.model.to("cpu")
+        torch.cuda.empty_cache()
+        # Fusion replaces harmonics with a cloned tensor; retain the original for comparison.
+        before_fusion = copy.copy(prediction.gaussians)
         cameras, intrinsics, diagnostics = prepare_long_geometry(prediction, images, gs_render_path)
         fused_ply = save_fused_gaussians(
             prediction.gaussians, Path(gs_render_path) / "da3_fused.ply")
         logger.info(f"Saved unoptimized DA3 + projected colors: {fused_ply}")
+        from depth_anything_3.utils.fused_preview import render_fused_previews
+        preview_dir = Path(gs_render_path) / "fused_preview"
+        preview_stats = render_fused_previews(
+            before_fusion, prediction.gaussians, cameras, intrinsics, images,
+            prediction.depth.shape[-2:],
+            prediction.scale_factor if prediction.is_metric else None, preview_dir,
+        )
+        logger.info(f"Saved three-camera still previews: {preview_dir}; "
+                    f"points={preview_stats['gaussian_count_after']}, views={preview_stats['views']}")
+        del before_fusion
         for name in ("mid.jpg", "close.jpg"):
             stats = diagnostics[name]
             logger.info(f"[long geometry] {name}: matches={stats['matches']}, "

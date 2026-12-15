@@ -1,5 +1,6 @@
 """CPU-only geometry, matching, texture fusion and orchestration regression tests."""
 import ast
+import copy
 import importlib.util
 import os
 from pathlib import Path
@@ -39,6 +40,12 @@ class ArrayTensor(np.ndarray):
         return ArrayTensor(np.asarray(value, dtype=self.dtype))
     def unsqueeze(self, dim):
         return np.expand_dims(self, dim).view(type(self))
+    def contiguous(self):
+        return type(self)(np.ascontiguousarray(self))
+    def permute(self, *axes):
+        return self.transpose(axes).view(type(self))
+    def clamp(self, minimum, maximum):
+        return np.clip(self, minimum, maximum).view(type(self))
     @property
     def device(self):
         return "cpu"
@@ -270,7 +277,7 @@ class LongGeometryTest(unittest.TestCase):
         def save(*args, **kwargs):
             calls["save"] = kwargs
             calls["save_render_result"] = args[1]
-        scope = dict(Path=Path, time=SimpleNamespace(time=lambda:0), logger=SimpleNamespace(info=lambda *_:None),
+        scope = dict(Path=Path, copy=copy, time=SimpleNamespace(time=lambda:0), logger=SimpleNamespace(info=lambda *_:None),
                      save_sparserecon=save, gc=SimpleNamespace(collect=lambda:None),
                      report_cuda=lambda *_:None,
                      torch=SimpleNamespace(as_tensor=ArrayTensor, cuda=SimpleNamespace(empty_cache=lambda:None)))
@@ -279,6 +286,7 @@ class LongGeometryTest(unittest.TestCase):
         for name in ["depth_anything_3", "depth_anything_3.utils",
                      "depth_anything_3.utils.export", "depth_anything_3.utils.export.gs",
                      "depth_anything_3.utils.named_lens_trajectories",
+                     "depth_anything_3.utils.fused_preview",
                      "depth_anything_3.utils.long_geometry"]:
             modules[name] = ModuleType(name)
         modules["depth_anything_3.utils.named_lens_trajectories"].validate_lens_names = lambda x:None
@@ -287,6 +295,10 @@ class LongGeometryTest(unittest.TestCase):
             calls["fused_ply"] = (gs, path)
             return str(path)
         modules["depth_anything_3.utils.long_geometry"].save_fused_gaussians = save_fused
+        def preview(before, after, cameras, intrinsics, paths, hw, scale, directory):
+            calls["preview"] = (before, after, cameras, intrinsics, paths, hw, scale, directory)
+            return dict(gaussian_count_after=80, views={})
+        modules["depth_anything_3.utils.fused_preview"].render_fused_previews = preview
         modules["depth_anything_3.utils.export.gs"].export_to_gs_video = export
         with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, modules):
             for name in ["long.jpg", "mid.jpg", "close.jpg"]:
@@ -306,6 +318,8 @@ class LongGeometryTest(unittest.TestCase):
             self.assertNotIn("export", calls)  # no planner / rasterizer / trajectory rendering
             self.assertEqual(calls["fused_ply"][1].name, "da3_fused.ply")
             self.assertIs(calls["fused_ply"][0], prediction.gaussians)
+            self.assertEqual(calls["preview"][-1].name, "fused_preview")
+            self.assertIsNot(calls["preview"][0], calls["preview"][1])
             self.assertIsNone(calls["save_render_result"])
             self.assertEqual(calls["save"]["input_cameras"][0].shape, (3,3,4))
             calls = video_calls

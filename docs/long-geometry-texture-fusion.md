@@ -104,3 +104,28 @@ CPU tests cover known homography / camera recovery, actual SIFT zoom matching,
 matching failures, visibility and blending, preservation of geometry, single-image
 DA3 invocation, metric-scale handling and COLMAP camera / color export. CUDA DA3,
 gsplat rasterization and end-to-end video / reconstruction require a server run.
+
+
+## Three-camera still previews
+
+Each run also renders the original DA3 colors and the fused colors using all
+Gaussians at the calibrated long/mid/close cameras. These are still PNGs at the
+DA3 processed resolution, not trajectory frames or diffusion outputs. Rendering
+uses raw opacity (with only the same finite-endpoint clamp as the PLY), all SH
+bands and the calibrated principal points. It does not apply the legacy
+renderer's bottom-opacity pruning or 5x opacity boost. The DA3 model is offloaded
+before still rendering to leave GPU memory for gsplat.
+
+Files under `<case>/3dgs_render/fused_preview/`:
+
+- `long.png`, `mid.png`, `close.png`: fused Gaussian renders.
+- `*_before.png`: same geometry and camera, before color projection.
+- `*_alpha.png`: accumulated opacity; dark areas indicate low Gaussian coverage.
+- `*_compare.png`: left=input, middle=before fusion, right=after fusion.
+- `preview_stats.json`: total point counts before/after, projected centers in each
+  camera frustum, opacity distribution and alpha coverage/differences.
+
+The preview rasterizer preserves the data written to `da3_fused.ply`; the COLMAP
+`points3D.ply` is still only an initialization point cloud. A visually missing
+region cannot be diagnosed from point count alone: compare before/after images
+and alpha to distinguish original geometry/opacity issues from color mapping.
