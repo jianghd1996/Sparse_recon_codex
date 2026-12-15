@@ -331,13 +331,24 @@ def render_points(points, colors, extrinsic, intrinsic, image_hw, radius=POINT_R
     return rgb.reshape(h,w,3),zbuffer.reshape(h,w)
 
 
-def extend_zoom_endpoint(intrinsics, factor=None):
-    """Extend optical zoom beyond close while retaining its principal point/pose."""
+def extend_zoom_endpoint(intrinsics, image_hw, factor=None):
+    """Zoom around close image center, not its possibly off-center principal point.
+
+    Intrinsics must already be scaled to the video's fixed canvas. Left-multiply
+    by a pixel-space zoom about (W/2,H/2), so that close's center ray still lands
+    at the output center. Pose and the other cameras' intrinsics stay unchanged.
+    """
     factor = VIDEO_END_ZOOM if factor is None else float(factor)
     if not np.isfinite(factor) or factor <= 0:
         raise ValueError("Endpoint zoom must be positive and finite")
-    result = np.asarray(intrinsics).copy()
-    result[-1,:2,:2] *= factor
+    h,w = map(float,image_hw)
+    if not np.isfinite([h,w]).all() or min(h,w) <= 0:
+        raise ValueError("Video dimensions must be positive and finite")
+    result = np.asarray(intrinsics,dtype=np.float64).copy()
+    zoom = np.array([[factor,0.,(1-factor)*w/2],
+                     [0.,factor,(1-factor)*h/2],
+                     [0.,0.,1.]])
+    result[-1] = zoom @ result[-1]
     return result
 
 
@@ -491,7 +502,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
         video_hw = fit_render_hw(hw)
         video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],video_hw)
                              for name,k in zip(images,pixel_ks)])
-        video_ks = extend_zoom_endpoint(video_ks)
+        video_ks = extend_zoom_endpoint(video_ks,video_hw)
         if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
             raise ValueError("Video requires at least two baseline frames and positive slowdown")
         video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
@@ -508,6 +519,8 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},
                  lighting_alignment=lighting_stats,video_end_zoom=VIDEO_END_ZOOM,
+                 video_focus_close_uv=[images["close.jpg"].shape[1]/2,images["close.jpg"].shape[0]/2],
+                 video_zoom_center_uv=[video_hw[1]/2,video_hw[0]/2],
                  video_hw=list(video_hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
                  intrinsics_render=render_ks.tolist(),coverage=coverage,

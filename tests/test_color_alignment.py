@@ -54,17 +54,28 @@ class ColorAlignmentTest(unittest.TestCase):
         np.testing.assert_array_equal(close,original)
         self.assertIs(adjusted['mid.jpg'],long)
 
-    def test_extended_endpoint_preserves_geometry_and_principal_point(self):
-        k = np.array([[500.,0,300],[0,510.,200],[0,0,1]])
-        ks = np.stack([k,k*1.]); ks[-1,:2,:2] *= 3
+    def test_extended_endpoint_centers_close_ray_with_offcenter_calibration(self):
+        k = np.array([[500.,7.,280],[0,510.,170],[0,0,1]])
+        ks = np.stack([k,k.copy()]); ks[-1,:2,:2] *= 3
         original = ks.copy()
-        extended = pc.extend_zoom_endpoint(ks,1.25)
+        hw = (480,640)
+        center = np.array([320.,240.,1.])
+        extended = pc.extend_zoom_endpoint(ks,hw,1.25)
         np.testing.assert_array_equal(ks,original)
-        np.testing.assert_array_equal(extended[-1,:,2],ks[-1,:,2])
+        np.testing.assert_array_equal(extended[0],ks[0])
         np.testing.assert_allclose(extended[-1,:2,:2],ks[-1,:2,:2]*1.25)
+        # Project the exact ray through close's image center, including skew and
+        # off-center principal point. It must remain in the middle after zoom.
+        ray = np.linalg.solve(ks[-1],center)
+        uv = extended[-1]@ray
+        np.testing.assert_allclose(uv/uv[2],center)
+        np.testing.assert_allclose(extended[-1,:2,2],1.25*ks[-1,:2,2]-.25*center[:2])
         e = np.repeat(np.eye(4)[None,:3],2,axis=0)
         poses,path_ks = pc.zoom_path(e,extended,11)
         np.testing.assert_allclose(poses,np.repeat(e[:1],11,axis=0))
         np.testing.assert_allclose(path_ks[-1],extended[-1])
+        np.testing.assert_allclose(pc.extend_zoom_endpoint(ks,hw,1.),ks)
         with self.assertRaises(ValueError):
-            pc.extend_zoom_endpoint(ks,float('nan'))
+            pc.extend_zoom_endpoint(ks,hw,float('nan'))
+        with self.assertRaises(ValueError):
+            pc.extend_zoom_endpoint(ks,(0,640))
