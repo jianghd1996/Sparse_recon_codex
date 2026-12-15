@@ -31,6 +31,16 @@ def fit_render_hw(image_hw):
     return max(1,round(h*scale)),max(1,round(w*scale))
 
 
+def fit_video_hw(image_hws):
+    """Fixed long-aspect canvas, capped at 1080p and every input's native size."""
+    sizes = [tuple(map(int,hw)) for hw in image_hws]
+    if not sizes or any(min(hw) < 1 for hw in sizes):
+        raise ValueError("Positive input image dimensions are required")
+    h,w = fit_render_hw(sizes[0])
+    scale = min([1.] + [min(sh/h,sw/w) for sh,sw in sizes])
+    return max(1,int(np.floor(h*scale))),max(1,int(np.floor(w*scale)))
+
+
 def upsample_depth(depth, target_hw):
     """Edge-aware depth resizing consistent with K' = diag(sx,sy,1) K.
 
@@ -499,9 +509,8 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                 draw.text((i*view_hw[1]+4,5),label,fill="white")
             comparison.save(preview/f"{stem}_compare.png")
             coverage[stem] = float(np.isfinite(rendered_depth).mean())
-        # Video requires a fixed canvas: use long's original resolution and scale
-        # the other cameras' pixel intrinsics to that canvas to preserve their FOV.
-        video_hw = fit_render_hw(hw)
+        # Fixed long-aspect canvas; never upscale a smaller close/mid input.
+        video_hw = fit_video_hw([image.shape[:2] for image in images.values()])
         video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],video_hw)
                              for name,k in zip(images,pixel_ks)])
         video_ks = extend_zoom_endpoint(video_ks,video_hw)

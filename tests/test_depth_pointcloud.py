@@ -25,6 +25,14 @@ class DepthPointCloudTest(unittest.TestCase):
                                 ((480,640),(480,640))]:
             self.assertEqual(pc.fit_render_hw(source),expected)
             self.assertAlmostEqual(source[1]/source[0],expected[1]/expected[0],places=5)
+    def test_video_canvas_does_not_upscale_any_input(self):
+        self.assertEqual(pc.fit_video_hw([(720,1280)]*3),(720,1280))
+        self.assertEqual(pc.fit_video_hw([(2160,3840),(1080,1920),(720,1280)]),(720,1280))
+        self.assertEqual(pc.fit_video_hw([(3840,2160),(1280,720)]),(1280,720))
+        self.assertEqual(pc.fit_video_hw([(2160,3840)]*3),(1080,1920))
+        with self.assertRaises(ValueError):
+            pc.fit_video_hw([])
+
     def test_native_depth_upsampling_keeps_edges_holes_and_intrinsic_geometry(self):
         y,x = np.indices((4,5))
         depth = (4+x*.01+y*.01).astype(np.float32)
@@ -268,7 +276,7 @@ class DepthPointCloudTest(unittest.TestCase):
                     ok,frame = capture.read()
                     if not ok:
                         break
-                    self.assertEqual(frame.shape[:2],images["long.jpg"].shape[:2])
+                    self.assertEqual(frame.shape[:2],tuple(stats["video_hw"]))
                     count += 1
             finally:
                 capture.release()
@@ -281,8 +289,10 @@ class DepthPointCloudTest(unittest.TestCase):
             self.assertEqual(stats["video_frames"],9)
             camera_path = json.loads((out/"long_to_close.json").read_text())
             native_k = pc.resize_intrinsics(k,depth.shape,(64,80))
-            np.testing.assert_allclose(camera_path["intrinsics"][0],native_k)
-            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],native_k[:2,:2]*4*pc.VIDEO_END_ZOOM)
+            video_k = pc.resize_intrinsics(native_k,(64,80),stats["video_hw"])
+            self.assertEqual(stats["video_hw"],[24,30])
+            np.testing.assert_allclose(camera_path["intrinsics"][0],video_k)
+            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],video_k[:2,:2]*4*pc.VIDEO_END_ZOOM)
 
 
 if __name__ == "__main__":
