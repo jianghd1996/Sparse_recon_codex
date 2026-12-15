@@ -440,11 +440,13 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     render_hws = {name:fit_render_hw(image.shape[:2]) for name,image in images.items()}
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],render_hws[name])
                           for name,k in zip(images,pixel_ks)])
-    from .color_alignment import align_close_lighting
-    fusion_images,lighting_stats = align_close_lighting(
-        images,cameras,pixel_ks,alignment,output_dir)
+    # Use original close colors; keep lighting fitting disabled.
+    lighting_stats = dict(status="disabled",reference="long.jpg",target="close.jpg")
+    (output_dir/"close_lighting_adjusted.png").unlink(missing_ok=True)
+    with open(output_dir/"lighting_alignment.json","w",encoding="utf-8") as file:
+        json.dump(lighting_stats,file,indent=2)
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
-        depth,long_k,cameras,pixel_ks,fusion_images,return_stages=True)
+        depth,long_k,cameras,pixel_ks,images,return_stages=True)
     mid_points,mid_colors = stages["mid"]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
