@@ -1,9 +1,12 @@
 # Single-long geometry and three-lens texture fusion
 
 This experiment is enabled directly on `experiment/three-lens-trajectories`.
-Keep the existing run entry point, exactly `long.jpg`, `mid.jpg`, `close.jpg`
-in the input image directory, and enable `run_DA3` to regenerate geometry and
-camera metadata. Old cached DA3 results do not exercise the new path.
+The run entry point now defaults to **geometry + 3DGS only**: `run_DA3=true`,
+`run_3dgs_iter=true`, `run_gen_video=false`, `run_livephoto=false`. Put exactly
+`long.jpg`, `mid.jpg`, `close.jpg` in the input image directory. No diffusion
+video model, trajectory planning or trajectory rasterization runs in this mode.
+Enable `run_DA3` to regenerate geometry and camera metadata; old cached DA3
+results do not exercise the new path.
 
 ## Flow
 
@@ -27,10 +30,17 @@ camera metadata. Old cached DA3 results do not exercise the new path.
 5. Update color SH coefficients (DC only in fused regions), keeping means,
    scales, rotations, opacities and Gaussian count unchanged. The same fused
    colors initialize the COLMAP point cloud.
-6. Render the same five 81-frame trajectories with the three calibrated
-   cameras. COLMAP contains three original image cameras plus 405 planned
-   cameras, but only one long-derived geometry grid. Pixel-space intrinsics are
-   consistently scaled for processing, rendering and reconstruction export.
+6. Export only the three calibrated input cameras and the fused point cloud.
+   Copy the three true inputs into `geometry_recon/image`, with COLMAP under
+   `geometry_recon/sparse/0`. Optimize 3DGS using exactly these three images,
+   without generated frames or additional sampling. This directory is separate
+   from previous `gen_video` caches. Pixel-space intrinsics remain consistently
+   scaled for processing and reconstruction export.
+
+The former five 81-frame trajectories remain available only when explicitly
+re-enabling `run_gen_video=true`; that mode retains the old `gen_video` directory.
+`debug=true` alone does not enable trajectory rendering in geometry-only mode.
+Crop enhancement and LivePhoto model loading are skipped without video generation.
 
 The Gaussian renderer now honors calibrated principal points and uses fx/fy
 directly; forcing every camera's principal point to the image center would
@@ -71,6 +81,7 @@ missing geometric structures or all the additional telephoto detail.
 ## Validation
 
 ```bash
+python -m unittest discover -s tests -p test_geometry_only_pipeline.py -v
 python -m unittest discover -s tests -p test_long_geometry.py -v
 python -m unittest discover -s tests -p test_named_lens_trajectories.py -v
 ```

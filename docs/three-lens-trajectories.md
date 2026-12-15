@@ -1,7 +1,9 @@
 # Three-lens trajectory experiment
 
-Current geometry path: **long.jpg-only DA3 geometry plus mid/close projected
-texture fusion**. See [long-geometry-texture-fusion.md](long-geometry-texture-fusion.md)
+Current default: **long.jpg-only DA3 geometry plus mid/close projected
+texture fusion, then 3DGS from the three original images**. Video generation
+and trajectory rendering are disabled; the trajectory description below applies
+only if explicitly re-enabling `run_gen_video=true`. See [long-geometry-texture-fusion.md](long-geometry-texture-fusion.md)
 for matching assumptions, diagnostics and tuning constants.
 
 Branch: `experiment/three-lens-trajectories`, based on

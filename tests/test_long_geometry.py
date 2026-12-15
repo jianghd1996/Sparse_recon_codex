@@ -225,6 +225,7 @@ class LongGeometryTest(unittest.TestCase):
             return "render-result"
         def save(*args, **kwargs):
             calls["save"] = kwargs
+            calls["save_render_result"] = args[1]
         scope = dict(Path=Path, time=SimpleNamespace(time=lambda:0), logger=SimpleNamespace(info=lambda *_:None),
                      save_sparserecon=save, gc=SimpleNamespace(collect=lambda:None),
                      report_cuda=lambda *_:None,
@@ -246,8 +247,18 @@ class LongGeometryTest(unittest.TestCase):
             # offload uses positional 'cpu'; allow both.
             model.to = lambda *_, **__:None
             args = SimpleNamespace(colmap_path=temp, data_path=temp, gs_render_path=temp,
-                                   extra_view=True, crop_ratio=.8, view_num=81, export_size=(100,80))
+                                   extra_view=True, crop_ratio=.8, view_num=81, export_size=(100,80),
+                                   render_trajectory=True)
             result = scope["infer"](SimpleNamespace(model=model, device="cpu"), args)
+            video_calls = calls.copy()
+            calls.clear()
+            args.render_trajectory = False
+            geometry_result = scope["infer"](SimpleNamespace(model=model, device="cpu"), args)
+            self.assertIsNone(geometry_result)
+            self.assertNotIn("export", calls)  # no planner / rasterizer / trajectory rendering
+            self.assertIsNone(calls["save_render_result"])
+            self.assertEqual(calls["save"]["input_cameras"][0].shape, (3,3,4))
+            calls = video_calls
         self.assertEqual(result, "render-result")
         self.assertEqual([Path(p).name for p in calls["forward"][0]], ["long.jpg"])
         self.assertIsNone(calls["forward"][1]["export_dir"])
@@ -288,6 +299,13 @@ class LongGeometryTest(unittest.TestCase):
                 paths.append(str(path))
             scope["save_sparserecon"](prediction, render, paths, temp, 81, .8,
                                       export_size=(100,80), input_cameras=(cameras, ks))
+            video_captured = captured.copy()
+            scope["save_sparserecon"](prediction, None, paths, temp, 81, .8,
+                                      export_size=(100,80), input_cameras=(cameras, ks))
+            self.assertEqual(captured["extrinsics"].shape, (3,3,4))
+            self.assertEqual(captured["intrinsics"].shape, (3,3,3))
+            self.assertEqual(len(captured["names"]), 3)
+            captured = video_captured
         self.assertEqual(captured["extrinsics"].shape, (408,3,4))
         self.assertEqual(captured["intrinsics"].shape, (408,3,3))
         self.assertEqual(captured["names"], ["input_close.jpg", "input_long.jpg", "input_mid.jpg"])

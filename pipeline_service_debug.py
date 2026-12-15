@@ -65,7 +65,7 @@ class SparseRecon:
     def build_model(self,):
         cur_py_path = os.path.dirname(os.path.realpath(__file__))
 
-        if self.args.use_enhance_crop:
+        if self.args.use_enhance_crop and self.args.run_gen_video:
             self.seg_module = Segmentation(os.path.join(cur_py_path, "Cloud_Models/Saliency-Face-DA3"), torch.device('cuda'))
             self.face_detector = FaceDetector(0.8, 50, os.path.join(cur_py_path, "Cloud_Models/Saliency-Face-DA3"), torch.device('cuda'))
 
@@ -95,7 +95,7 @@ class SparseRecon:
         self.mp_ctx = mp.get_context("spawn")
 
         total_gpus = self.world_size
-        if self.args.run_livephoto:
+        if self.args.run_livephoto and self.args.run_gen_video:
             self.img_captioner = None
             if getattr(self.args, "livephoto_captioner", True):
                 from qwen_vl3_images_caption_multigpu_offload import ImagesCaptioner
@@ -403,7 +403,8 @@ class SparseRecon:
 
         self.gs_render_path = os.path.join(work_dir, "3dgs_render")
         # self.gs_render_vid_path =  os.path.join(self.gs_render_path, "gs_render.mp4")
-        self.gen_vid_path = os.path.join(work_dir, "gen_video")
+        # Keep original-only reconstruction separate from cached generated frames.
+        self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon")
         self.vid_path = f"{self.gen_vid_path}/result.mp4"
         self.livephoto_vid_path = f"{self.gen_vid_path}/livephoto.mp4"
         self.colmap_path = os.path.join(self.gen_vid_path, "sparse", "0")
@@ -486,7 +487,7 @@ class SparseRecon:
             # 单图重建用40帧
             self.max_frames = 40
             # 用livephoto补充新视角
-            if self.args.run_livephoto:
+            if self.args.run_livephoto and self.args.run_gen_video:
                 st_T = time.time()
                 logger.info("run livephoto to augment images first")
                 self.offload_A_future = self._run_pool_A_livephoto(self.img_path, self.live_photo_video, self.img_size)
@@ -551,7 +552,7 @@ class SparseRecon:
         #   第一次得到crop ratio给到前馈式用于轨迹生成
         #   第二次对图像进行裁切，用于视频生成局部增强
         st_T = time.time()
-        if self.args.use_enhance_crop and not self.is_livephoto:
+        if self.args.use_enhance_crop and self.args.run_gen_video and not self.is_livephoto:
             crop_mask_path = os.path.join(work_dir, "crop_image_mask")
             os.makedirs(crop_mask_path, exist_ok=True)
             try:
@@ -607,6 +608,7 @@ class SparseRecon:
                 crop_ratio: float
                 extra_view: list
                 export_size: tuple
+                render_trajectory: bool
 
             render_result = self.run_DA3.infer(args=DA3Params(
                 data_path=self.img_path,
@@ -616,8 +618,9 @@ class SparseRecon:
                 crop_ratio=crop_ratio,
                 extra_view=[self.args.use_view_extrapolation, self.is_livephoto], # 默认只有单图才走livephoto模式
                 export_size=self.reconstruction_size,
+                render_trajectory=self.args.run_gen_video,
             ))
-            if self.debug:
+            if self.debug and render_result is not None:
                 debug_video_path = os.path.join(self.gs_render_path, "gs_render.mp4")
                 frames = render_result.rendered_images
                 first_frame = torch.as_tensor(frames[0])
@@ -646,11 +649,11 @@ class SparseRecon:
                 if os.path.getsize(debug_video_path) == 0:
                     raise RuntimeError(f"DA3 debug video is empty: {debug_video_path}")
                 logger.info(f"Saved DA3 debug video: {debug_video_path}")
-            gen_index, enhance = render_result.gen_index
+            gen_index, enhance = ([0], []) if render_result is None else render_result.gen_index
             logger.info(f"gen_index: {gen_index}")
 
             # 如果进行画面裁剪，则修改对应图片下标（对应裁剪后图片）
-            if self.args.use_enhance_crop and not self.is_livephoto:
+            if self.args.use_enhance_crop and self.args.run_gen_video and not self.is_livephoto:
                 for i in range(len(enhance)):
                     if enhance[i] == 1:
                         for j in range(len(gen_index[i])):
@@ -663,7 +666,7 @@ class SparseRecon:
 
             _cleanup_cuda()
 
-        elif self.args.run_gen_video or self.args.run_3dgs_iter:
+        elif self.args.run_gen_video:
             # 分阶段重跑：从磁盘读取上次 DA3 保存的轨迹计划
             _gen_index_path = os.path.join(self.gs_render_path, "gen_index.json")
             if not os.path.isfile(_gen_index_path):
@@ -673,6 +676,8 @@ class SparseRecon:
             with open(_gen_index_path, "r", encoding="utf-8") as f:
                 gen_index = json.load(f)
             circle = gen_index[-1]
+        else:
+            circle = 0  # Geometry-only reruns do not require a trajectory plan.
 
         ffrecon_time = time.time()-st_T
         logger.info(f"ffrecon took: {ffrecon_time}s")
@@ -735,11 +740,12 @@ class SparseRecon:
                 resize_to_colmap=self.args.use_resize_drop,
             )
             if self.save_necessary_only:
-                expected_count = self.max_frames + len(gt_image_paths)
+                generated_count = self.max_frames if self.args.run_gen_video else 0
+                expected_count = generated_count + len(gt_image_paths)
                 if reconstruction_frame_count != expected_count:
                     raise ValueError(
-                        f"Expected {self.max_frames} generated + {len(gt_image_paths)} input images"
-                        f" = {expected_count}, found {reconstruction_frame_count}; rerun video generation"
+                        f"Expected {generated_count} generated + {len(gt_image_paths)} input images"
+                        f" = {expected_count}, found {reconstruction_frame_count}; check reconstruction image directory"
                     )
             logger.info(
                 f"Reconstruction images: {reconstruction_frame_count - len(gt_image_paths)} generated"
@@ -770,3 +776,4 @@ class SparseRecon:
             self.offload_B_future.result()
 
         return export_dir
+

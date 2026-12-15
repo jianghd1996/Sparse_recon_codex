@@ -291,17 +291,22 @@ def save_sparserecon(prediction, render_result, images_paths, colmap_path, view_
         intrinsic_cp[idx] = default_intrinsic[idx]
         ori_intrinsic_cp[idx] = ori_intrinsic[idx]
 
-    # torch: N*3*4, N*3*3
-    extrinsic_render = render_result.extrinsics
-    gen_index, enhance = render_result.gen_index
-    intrinsic_render = interpolate_intrinsics_sparse_view(ori_intrinsic_cp, gen_index[:-1], view_num)
-    for i in range(len(enhance)):
-        if enhance[i] == 1:
-            st = i * view_num
-            ed = (i+1) * view_num
-            for k in range(st, ed):
-                intrinsic_render[k][0][0] /= crop_ratio
-                intrinsic_render[k][1][1] /= crop_ratio
+    if render_result is None:
+        extrinsic_render = np.empty((0, 3, 4), dtype=extrinsics.dtype)
+        intrinsic_render = np.empty((0, 3, 3), dtype=intrinsics.dtype)
+    else:
+        # torch: N*3*4, N*3*3
+        extrinsic_render = render_result.extrinsics
+        gen_index, enhance = render_result.gen_index
+        intrinsic_render = interpolate_intrinsics_sparse_view(ori_intrinsic_cp, gen_index[:-1], view_num)
+        for i in range(len(enhance)):
+            if enhance[i] == 1:
+                st = i * view_num
+                ed = (i+1) * view_num
+                for k in range(st, ed):
+                    intrinsic_render[k][0][0] /= crop_ratio
+                    intrinsic_render[k][1][1] /= crop_ratio
+    
 
     points_xyf = create_pixel_coordinate_grid(num_frames, height, width)
 
@@ -375,7 +380,6 @@ class run_DA3(object):
 
         start_time = time.time()
         from depth_anything_3.utils.long_geometry import prepare_long_geometry
-        from depth_anything_3.utils.export.gs import export_to_gs_video
 
         # No multi-view inference / triangulation: mid and close supply texture only.
         long_image = next(path for path in images if Path(path).name == "long.jpg")
@@ -392,18 +396,22 @@ class run_DA3(object):
                         f"inliers={stats['inliers']}, median_error={stats['median_error_px']:.3f}px")
         logger.info(f"[long geometry] points={diagnostics['geometry_points']}, "
                     f"texture coverage={diagnostics['colored_points']}")
-        world_cameras = cameras.copy()
-        if prediction.is_metric and prediction.scale_factor is not None:
-            world_cameras[:, :3, 3] /= prediction.scale_factor
-        means = prediction.gaussians.means
-        render_result = export_to_gs_video(
-            prediction, gs_render_path, crop_ratio=args.crop_ratio,
-            view_num=args.view_num, extra_view=extra_view,
-            extrinsics=torch.as_tensor(world_cameras, device=means.device, dtype=means.dtype).unsqueeze(0),
-            intrinsics=torch.as_tensor(intrinsics, device=means.device, dtype=means.dtype).unsqueeze(0),
-        )
+        render_result = None
+        if getattr(args, "render_trajectory", False):
+            from depth_anything_3.utils.export.gs import export_to_gs_video
+
+            world_cameras = cameras.copy()
+            if prediction.is_metric and prediction.scale_factor is not None:
+                world_cameras[:, :3, 3] /= prediction.scale_factor
+            means = prediction.gaussians.means
+            render_result = export_to_gs_video(
+                prediction, gs_render_path, crop_ratio=args.crop_ratio,
+                view_num=args.view_num, extra_view=extra_view,
+                extrinsics=torch.as_tensor(world_cameras, device=means.device, dtype=means.dtype).unsqueeze(0),
+                intrinsics=torch.as_tensor(intrinsics, device=means.device, dtype=means.dtype).unsqueeze(0),
+            )
         end_time = time.time()
-        logger.info(f"Forward and Rendering DONE. Time: {end_time - start_time} seconds")
+        logger.info(f"Geometry and texture fusion DONE. Time: {end_time - start_time} seconds")
 
         start_time = time.time()
         save_sparserecon(prediction, render_result, images, colmap_path, args.view_num, args.crop_ratio,

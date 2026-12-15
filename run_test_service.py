@@ -33,27 +33,27 @@ import time
 
 if __name__ == "__main__":
     json_str="""{
-                "debug":true,
+                "debug":false,
                 "use_input_icc_drop":true,
                 "use_resize_drop":false,
                 
                 "run_DA3":true,
-                    "use_enhance_crop":true,
-                    "use_view_extrapolation":true,
+                    "use_enhance_crop":false,
+                    "use_view_extrapolation":false,
 
-                "run_livephoto":true,
+                "run_livephoto":false,
                     "livephoto_captioner":false,
                     "livephoto_model_offload":true,
                     "livephoto_vae_offload":true,
                 
-                "run_gen_video":true,
+                "run_gen_video":false,
                     "view_num":81,
                     "gen_vid_infer_step":6,
                     "gen_vid_fps":30,
                     "video_offload":true,
                     "video_vae_offload":true,
                     "video_batch_size":1,
-                    "video_warmup":true,
+                    "video_warmup":false,
                     "video_warmup_sizes":[[1920,1088]],
                 "world_size":2,
 
@@ -88,3 +88,4 @@ if __name__ == "__main__":
             print(f"process {data_dir}")
             export_dir=os.path.join(data_dir,"export")
             recon(work_dir=data_dir, export_dir=export_dir, mode="scene")
+
