@@ -396,12 +396,12 @@ class SparseRecon:
 
     def init_recon(self, work_dir:str):
         self.img_path = os.path.join(work_dir, "image")
-        # Stage only the two active images, so even preprocessing ignores close.
-        self.list_imgs = ["long.jpg", "mid.jpg"]
+        # Stage the three named lens images without changing the originals.
+        self.list_imgs = ["long.jpg", "mid.jpg", "close.jpg"]
         for name in self.list_imgs:
             if not os.path.isfile(os.path.join(self.img_path,name)):
                 raise FileNotFoundError(os.path.join(self.img_path,name))
-        active_path = os.path.join(work_dir,"image_long_mid")
+        active_path = os.path.join(work_dir,"image_three_lens")
         os.makedirs(active_path,exist_ok=True)
         for name in self.list_imgs:
             shutil.copy2(os.path.join(self.img_path,name),os.path.join(active_path,name))
@@ -415,7 +415,7 @@ class SparseRecon:
         self.gs_render_path = os.path.join(work_dir, "depth_pointcloud")
         # self.gs_render_vid_path =  os.path.join(self.gs_render_path, "gs_render.mp4")
         # Keep original-only reconstruction separate from cached generated frames.
-        self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon_long_mid")
+        self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon_three_lens")
         self.vid_path = f"{self.gen_vid_path}/result.mp4"
         self.livephoto_vid_path = f"{self.gen_vid_path}/livephoto.mp4"
         self.colmap_path = os.path.join(self.gen_vid_path, "sparse", "0")

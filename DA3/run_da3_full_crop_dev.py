@@ -364,14 +364,14 @@ class run_DA3(object):
         self.device = device
     
     def infer(self, args):
-        """Depth-only long/mid experiment: no Gaussian head or gsplat rendering."""
+        """Depth-only three-lens experiment: no Gaussian head or gsplat rendering."""
         from depth_anything_3.utils.long_geometry import select_lens_images
         from depth_anything_3.utils.depth_pointcloud import run_depth_pointcloud
 
         images = select_lens_images(
-            str(path) for path in Path(args.data_path).iterdir()
-            if path.suffix.lower() in {".jpg", ".jpeg", ".png"}
-        )
+            [str(path) for path in Path(args.data_path).iterdir()
+             if path.suffix.lower() in {".jpg", ".jpeg", ".png"}],
+            active_names=("long.jpg","mid.jpg","close.jpg"))
         long_image = next(path for path in images if Path(path).name == "long.jpg")
         start = time.perf_counter()
         self.model.to(device=self.device)
@@ -390,7 +390,7 @@ class run_DA3(object):
         stats = run_depth_pointcloud(prediction, images, args.gs_render_path,
                                      frame_count=args.view_num)
         logger.info(f"Depth point-cloud export/render: {time.perf_counter()-start:.2f}s; "
-                    f"long={stats['long_points']}, mid={stats['mid_points']}, "
+                    f"long={stats['long_points']}, mid={stats['mid_points']}, close={stats['close_points']}, "
                     f"total={stats['total_points']}, coverage={stats['coverage']}")
         logger.info(f"Saved XYZRGB PLY, still previews and zoom video: {args.gs_render_path}")
         return None

@@ -1,12 +1,12 @@
-# Current experiment: depth-only long + mid point cloud
+# Current experiment: depth-only long + mid + close point cloud
 
 Branch: `experiment/three-lens-trajectories`.
 Run the existing `run_test_service.py` with `run_DA3=true` and
 `run_livephoto=false`, `run_gen_video=false`, `run_3dgs_iter=false`.
 The pipeline rejects enabling the old model / optimization stages in this version.
 
-Inputs are `image/long.jpg` and `image/mid.jpg`; `close.jpg` is ignored.
-The originals are staged in `image_long_mid` before preprocessing. ICC handling
+Inputs are exactly `image/long.jpg`, `image/mid.jpg` and `image/close.jpg`.
+The originals are staged in `image_three_lens` before preprocessing. ICC handling
 and the existing input preprocessing settings remain in effect.
 
 ## Data flow
@@ -16,18 +16,20 @@ and the existing input preprocessing settings remain in effect.
 2. Back-project each finite positive depth pixel with
    `X_camera = Z * inv(K) @ [u,v,1]`, then transform to world coordinates.
    Z is optical-axis depth, not distance along a normalized ray.
-3. Sample RGB directly from the long image. Estimate the mid camera using the
+3. Sample RGB directly from the long image. Estimate the mid/close cameras using the
    existing mutual-SIFT / RANSAC / zero-skew camera fitting implementation.
    Cameras share an optical center and may have slight rotation differences.
-4. Project mid image colors onto existing depth points, feathering the image
-   border. Add up to `MAX_MID_POINTS=1000000` mid pixel samples on the same long
-   depth surface. Bilinear depth interpolation rejects invalid cells and cells
+4. First project mid colors and add mid surface samples; then apply close colors
+   and add close samples. Each stage feathers its border into the previous
+   lenses, so close borders inherit mid colors rather than reverting to long.
+   Caps are `MAX_MID_POINTS=1000000` and `MAX_CLOSE_POINTS=1000000`, separately.
+   Both lenses sample only the same long depth surface. Bilinear depth interpolation rejects invalid cells and cells
    with over 5% relative depth variation.
 5. Save plain binary XYZRGB PLY and render with a CPU Z-buffer. Each output
-   pixel shows the nearest point; exact-depth ties favor later mid samples.
+   pixel shows the nearest point; exact-depth ties favor later samples (close over mid over long).
    There are no opacity, scale, rotation, SH, Gaussian density or alpha layers.
-6. Render two original-camera views and an 81-frame (run `view_num`), 24-FPS
-   long-to-mid video, streaming frames directly to MP4.
+6. Render three original-camera views and an 81-frame (run `view_num`), 24-FPS
+   long-to-close video, streaming frames directly to MP4.
 
 DA3 nested-model output depth and extrinsic translations are scaled together.
 They are used directly: the Gaussian-specific translation / scale_factor
@@ -45,22 +47,24 @@ All new outputs are under `<case>/depth_pointcloud/`, separate from old
 | File | Content |
 | --- | --- |
 | `long_only.ply` | Long depth points with long RGB |
-| `long_mid.ply` | Long depth plus mid surface samples, pixel RGB |
+| `long_mid.ply` | Intermediate long + mid point cloud, before close |
+| `long_mid_close.ply` | Final three-image point cloud, pixel RGB |
 | `long_depth.npy` | Original DA3 predicted depth |
 | `long_depth.png` | Grayscale depth visualization, percentile normalized |
-| `preview/long.png`, `preview/mid.png` | Z-buffer renders of fused cloud |
+| `preview/long.png`, `preview/mid.png`, `preview/close.png` | Z-buffer renders of final fused cloud |
 | `preview/*_long_only.png` | Baseline renders of long-only cloud |
-| `preview/*_compare.png` | Input / long-only render / long+mid render |
+| `preview/*_long_mid.png` | Intermediate long + mid renders |
+| `preview/*_compare.png` | Input / long-only / long+mid / long+mid+close |
 | `preview/*_coverage.png` | White=rendered point, black=uncovered |
 | `preview/*_depth.npy` | Rendered Z-buffer; uncovered pixels contain infinity |
-| `long_to_mid.mp4` | Pure point-cloud camera / focal transition |
-| `long_to_mid.json` | Video camera calibration per frame |
+| `long_to_close.mp4` | Pure point-cloud camera / focal transition from long to close |
+| `long_to_close.json` | Video camera calibration per frame |
 | `pointcloud_stats.json` | Match diagnostics, point counts, calibration and coverage |
 
 PLY contains only `x,y,z` float32 and `red,green,blue` uint8. Use a point-cloud
 viewer rather than treating these as Gaussian PLY files.
 
-Tune `MAX_MID_POINTS`, `MAX_RELATIVE_DEPTH_JUMP` and `POINT_RADIUS` in
+Tune `MAX_MID_POINTS`, `MAX_CLOSE_POINTS`, `MAX_RELATIVE_DEPTH_JUMP` and `POINT_RADIUS` in
 `DA3/src/depth_anything_3/utils/depth_pointcloud.py`.
 Default point radius 1 covers a 3x3-pixel render footprint; radius 0 gives exact
 single-pixel points. Point size affects displayed coverage, not exported XYZRGB.

@@ -19,7 +19,7 @@ pc = importlib.import_module("depth_anything_3.utils.depth_pointcloud")
 
 
 class DepthPointCloudTest(unittest.TestCase):
-    def scene(self,depth=None):
+    def scene(self,depth=None,three_lenses=False):
         depth = np.full((8,10),4.) if depth is None else depth
         k = np.array([[8.,0,4.5],[0,8.,3.5],[0,0,1.]])
         ks = np.tile(k,(2,1,1))
@@ -28,6 +28,12 @@ class DepthPointCloudTest(unittest.TestCase):
         images = {"long.jpg":np.full((64,80,3),[255,0,0],np.uint8),
                   "mid.jpg":np.full((64,80,3),[0,0,255],np.uint8)}
         cameras = np.tile(np.eye(4)[:3],(2,1,1))
+        if three_lenses:
+            close_k = ks[0].copy()
+            close_k[:2,:2] *= 4
+            ks = np.concatenate([ks,close_k[None]])
+            cameras = np.concatenate([cameras,cameras[:1]])
+            images["close.jpg"] = np.full((64,80,3),[0,255,0],np.uint8)
         return depth,k,cameras,ks,images
 
     def test_backprojection_reprojection_uses_z_not_ray_distance(self):
@@ -52,6 +58,33 @@ class DepthPointCloudTest(unittest.TestCase):
         np.testing.assert_array_equal(original,np.tile([255,0,0],(80,1)))
         self.assertTrue((colors == [0,0,255]).all(1).any())
         self.assertTrue((colors == [255,0,0]).all(1).any())
+
+    def test_close_adds_points_and_color_without_mutating_mid_stage(self):
+        scene = self.scene(three_lenses=True)
+        baseline,original,points,colors,stats,stages = pc.build_cloud(*scene,return_stages=True)
+        mid_points,mid_colors = stages["mid"]
+        self.assertGreater(stats["mid_points"],0)
+        self.assertGreater(stats["close_points"],0)
+        self.assertEqual(stats["total_points"],len(baseline)+stats["mid_points"]+stats["close_points"])
+        self.assertEqual(len(mid_points),len(baseline)+stats["mid_points"])
+        self.assertTrue((mid_colors == [0,0,255]).all(1).any())
+        self.assertFalse((mid_colors == [0,255,0]).all(1).any())
+        self.assertTrue((colors == [0,255,0]).all(1).any())
+        self.assertTrue((colors == [0,0,255]).all(1).any())
+        np.testing.assert_allclose(points[:,2],4)
+        # The retained two-lens stage is identical to a separate two-lens build.
+        two = self.scene()
+        _,_,reference,reference_rgb,_ = pc.build_cloud(*two)
+        np.testing.assert_array_equal(mid_points,reference)
+        np.testing.assert_array_equal(mid_colors,reference_rgb)
+
+    def test_close_depth_edges_remain_on_source_surfaces(self):
+        depth = np.full((8,10),4.)
+        depth[:,:5] = 2.
+        result = pc.build_cloud(*self.scene(depth=depth,three_lenses=True))
+        points,stats = result[2],result[4]
+        self.assertTrue((np.isclose(points[:,2],2)|np.isclose(points[:,2],4)).all())
+        self.assertGreater(stats["rejected_close_samples"],0)
 
     def test_invalid_depth_is_excluded_and_discontinuities_not_interpolated(self):
         depth,k,cameras,ks,images = self.scene()
@@ -96,7 +129,7 @@ class DepthPointCloudTest(unittest.TestCase):
         self.assertTrue(np.isinf(depth[0,0]))
 
     def test_full_depth_only_outputs_and_real_video_roundtrip(self):
-        depth,k,cameras,ks,images = self.scene()
+        depth,k,cameras,ks,images = self.scene(three_lenses=True)
         # Depth and translation already share metric scale. A bogus Gaussian scale
         # conversion would place points at a different world-space origin.
         e = np.eye(4)[:3]
@@ -106,7 +139,7 @@ class DepthPointCloudTest(unittest.TestCase):
         # No gaussians attribute exists: the complete pipeline must work without it.
         def match(base,target,base_k):
             mid_k = base_k.copy()
-            mid_k[:2,:2] *= 2
+            mid_k[:2,:2] *= 4 if target[0,0,1] > 100 else 2
             return mid_k,np.eye(3),dict(inliers=80,matches=90,median_error_px=.1)
         with tempfile.TemporaryDirectory() as temp:
             paths = []
@@ -117,15 +150,15 @@ class DepthPointCloudTest(unittest.TestCase):
             with patch.object(pc,"match_lens",side_effect=match):
                 stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5)
             out = Path(temp)/"output"
-            for name in ["long_only.ply","long_mid.ply","long_depth.npy","long_depth.png",
-                         "long_to_mid.mp4","long_to_mid.json","pointcloud_stats.json"]:
+            for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth.png",
+                         "long_to_close.mp4","long_to_close.json","pointcloud_stats.json"]:
                 self.assertTrue((out/name).is_file(),name)
-            for name in ["long","mid"]:
+            for name in ["long","mid","close"]:
                 self.assertTrue((out/"preview"/f"{name}_compare.png").is_file())
             self.assertFalse(stats["infer_gs"])
-            self.assertEqual(stats["input_names"],["long.jpg","mid.jpg"])
+            self.assertEqual(stats["input_names"],["long.jpg","mid.jpg","close.jpg"])
             self.assertEqual(stats["extrinsics"][0][2][3],-3)
-            capture = cv2.VideoCapture(str(out/"long_to_mid.mp4"))
+            capture = cv2.VideoCapture(str(out/"long_to_close.mp4"))
             count = 0
             try:
                 while capture.read()[0]:
@@ -134,9 +167,9 @@ class DepthPointCloudTest(unittest.TestCase):
                 capture.release()
             self.assertEqual(count,5)
             np.testing.assert_allclose(np.load(out/"long_depth.npy"),depth)
-            camera_path = json.loads((out/"long_to_mid.json").read_text())
+            camera_path = json.loads((out/"long_to_close.json").read_text())
             np.testing.assert_allclose(camera_path["intrinsics"][0],k)
-            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],k[:2,:2]*2)
+            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],k[:2,:2]*4)
 
 
 if __name__ == "__main__":

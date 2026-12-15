@@ -11,6 +11,7 @@ from .long_geometry import (load_rgb, resize_intrinsics, project, match_lens,
                            select_lens_images, _sample, FEATHER_FRACTION)
 
 MAX_MID_POINTS = 1_000_000
+MAX_CLOSE_POINTS = 1_000_000
 MAX_RELATIVE_DEPTH_JUMP = 0.05
 POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
 
@@ -48,8 +49,23 @@ def _feather(uv, hw):
     return weight*weight*(3-2*weight)
 
 
-def build_cloud(depth, long_k, cameras, pixel_ks, images):
-    """Return long-only and long+mid colored clouds; all geometry comes from depth."""
+def _paint(points, colors, camera, intrinsic, image):
+    output = colors.copy()
+    uv,z = project(points,camera,intrinsic)
+    h,w = image.shape[:2]
+    visible = (np.isfinite(uv).all(1) & (z > 0) & (uv[:,0] >= 0) &
+               (uv[:,0] <= w-1) & (uv[:,1] >= 0) & (uv[:,1] <= h-1))
+    ids = np.flatnonzero(visible)
+    weight = _feather(uv[ids],(h,w))[:,None]
+    output[ids] = (1-weight)*output[ids] + weight*_sample(image,uv[ids])
+    return output
+
+
+def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
+    """Pixel-colored surface samples in long -> mid -> close priority order."""
+    names = list(images)
+    if names[0] != "long.jpg" or len(names) != len(cameras) or len(names) != len(pixel_ks):
+        raise ValueError("Camera and image order must match, starting with long.jpg")
     depth = np.asarray(depth,dtype=np.float64)
     h,w = depth.shape
     y,x = np.indices((h,w))
@@ -58,45 +74,53 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images):
     uv = grid[valid]
     if not len(uv):
         raise ValueError("DA3 has no finite positive depth pixels")
-    points = unproject(uv,depth.ravel()[valid],long_k,cameras[0])
+    baseline = unproject(uv,depth.ravel()[valid],long_k,cameras[0]).astype(np.float32)
     long_hw = images["long.jpg"].shape[:2]
-    source_uv = uv * [long_hw[1]/w,long_hw[0]/h]
-    long_colors = _sample(images["long.jpg"],source_uv)
-    fused_colors = long_colors.copy()
-    target_uv,z = project(points,cameras[1],pixel_ks[1])
-    mh,mw = images["mid.jpg"].shape[:2]
-    visible = (np.isfinite(target_uv).all(1) & (z > 0) &
-               (target_uv[:,0] >= 0) & (target_uv[:,0] <= mw-1) &
-               (target_uv[:,1] >= 0) & (target_uv[:,1] <= mh-1))
-    ids = np.flatnonzero(visible)
-    weight = _feather(target_uv[ids],(mh,mw))[:,None]
-    fused_colors[ids] = ((1-weight)*long_colors[ids] +
-                         weight*_sample(images["mid.jpg"],target_uv[ids]))
-    # Denser mid pixels reference the same long depth surface through a homography.
-    step = max(1,int(np.ceil(np.sqrt(mh*mw/MAX_MID_POINTS))))
-    yy,xx = np.meshgrid(np.arange(step/2-.5,mh-1,step),
-                        np.arange(step/2-.5,mw-1,step),indexing="ij")
-    mid_uv = np.column_stack([xx.ravel(),yy.ravel()])
-    mapping = long_k @ cameras[0,:,:3] @ cameras[1,:,:3].T @ np.linalg.inv(pixel_ks[1])
-    mapped = np.column_stack([mid_uv,np.ones(len(mid_uv))]) @ mapping.T
-    forward = np.isfinite(mapped).all(1) & (mapped[:,2] > 1e-8)
-    source = np.full((len(mid_uv),2),np.nan)
-    source[forward] = mapped[forward,:2]/mapped[forward,2:3]
-    valid_mid,mid_z = sample_surface(depth,source)
-    mid_uv,source = mid_uv[valid_mid],source[valid_mid]
-    mid_points = unproject(source,mid_z,long_k,cameras[0])
-    mid_color = _sample(images["mid.jpg"],mid_uv)
-    source_rgb = _sample(images["long.jpg"],source*[long_hw[1]/w,long_hw[0]/h])
-    weight = _feather(mid_uv,(mh,mw))[:,None]
-    mid_color = (1-weight)*source_rgb + weight*mid_color
-    # Keeping coarse samples is harmless with a nearest-depth Z-buffer: no alpha layers.
-    fused_points = np.concatenate([points,mid_points]).astype(np.float32)
-    colors = np.rint(np.clip(np.concatenate([fused_colors,mid_color]),0,1)*255).astype(np.uint8)
-    original_colors = np.rint(np.clip(long_colors,0,1)*255).astype(np.uint8)
-    stats = dict(long_points=len(points),mid_points=len(mid_points),total_points=len(fused_points),
-                 invalid_long_depth=int((~valid).sum()),mid_sample_step=step,
-                 rejected_mid_samples=int((~valid_mid).sum()),point_radius=POINT_RADIUS)
-    return points.astype(np.float32),original_colors,fused_points,colors,stats
+    original_colors = _sample(images["long.jpg"],uv*[long_hw[1]/w,long_hw[0]/h])
+    points,colors = baseline.copy(),original_colors.copy()
+    stages = {}
+    stats = dict(long_points=len(baseline),invalid_long_depth=int((~valid).sum()),
+                 point_radius=POINT_RADIUS,lenses={})
+    for lens,name in enumerate(names[1:],start=1):
+        image = images[name]
+        mh,mw = image.shape[:2]
+        colors = _paint(points,colors,cameras[lens],pixel_ks[lens],image)
+        budget = MAX_CLOSE_POINTS if name == "close.jpg" else MAX_MID_POINTS
+        step = max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
+        yy,xx = np.meshgrid(np.arange(step/2-.5,mh-1,step),
+                            np.arange(step/2-.5,mw-1,step),indexing="ij")
+        target_uv = np.column_stack([xx.ravel(),yy.ravel()])
+        mapping = long_k @ cameras[0,:,:3] @ cameras[lens,:,:3].T @ np.linalg.inv(pixel_ks[lens])
+        mapped = np.column_stack([target_uv,np.ones(len(target_uv))]) @ mapping.T
+        forward = np.isfinite(mapped).all(1) & (mapped[:,2] > 1e-8)
+        source = np.full((len(target_uv),2),np.nan)
+        source[forward] = mapped[forward,:2]/mapped[forward,2:3]
+        valid_lens,lens_z = sample_surface(depth,source)
+        target_uv,source = target_uv[valid_lens],source[valid_lens]
+        new_points = unproject(source,lens_z,long_k,cameras[0]).astype(np.float32)
+        new_colors = _sample(images["long.jpg"],source*[long_hw[1]/w,long_hw[0]/h])
+        # Border colors inherit the previous lenses, not raw long RGB; otherwise
+        # close's feather boundary would reintroduce a long-colored seam over mid.
+        for previous in range(1,lens):
+            new_colors = _paint(new_points,new_colors,cameras[previous],pixel_ks[previous],images[names[previous]])
+        weight = _feather(target_uv,(mh,mw))[:,None]
+        new_colors = (1-weight)*new_colors + weight*_sample(image,target_uv)
+        points = np.concatenate([points,new_points])
+        colors = np.concatenate([colors,new_colors])
+        label = Path(name).stem
+        lens_stats = dict(points=len(new_points),sample_step=step,
+                          rejected_samples=int((~valid_lens).sum()))
+        stats["lenses"][label] = lens_stats
+        stats[f"{label}_points"] = len(new_points)
+        stats[f"{label}_sample_step"] = step
+        stats[f"rejected_{label}_samples"] = lens_stats["rejected_samples"]
+        if return_stages:
+            stages[label] = (points, np.rint(np.clip(colors,0,1)*255).astype(np.uint8))
+    stats["total_points"] = len(points)
+    rgb = np.rint(np.clip(colors,0,1)*255).astype(np.uint8)
+    original_rgb = np.rint(np.clip(original_colors,0,1)*255).astype(np.uint8)
+    result = (baseline,original_rgb,points,rgb,stats)
+    return result+(stages,) if return_stages else result
 
 
 def save_xyzrgb(points, colors, path):
@@ -165,13 +189,13 @@ def render_points(points, colors, extrinsic, intrinsic, image_hw, radius=POINT_R
 def zoom_path(cameras, intrinsics, frame_count):
     if frame_count < 2:
         raise ValueError("At least two zoom frames are required")
-    a,b = cameras
+    a,b = cameras[0],cameras[-1]
     t = np.linspace(0,1,frame_count)
     c2w = Slerp([0,1],Rotation.from_matrix(np.stack([a[:,:3].T,b[:,:3].T])))(t).as_matrix()
     centers = (1-t[:,None])*(-a[:,:3].T@a[:,3]) + t[:,None]*(-b[:,:3].T@b[:,3])
     r = c2w.transpose(0,2,1)
     extr = np.concatenate([r,-np.einsum("nij,nj->ni",r,centers)[...,None]],axis=2)
-    ks = (1-t[:,None,None])*intrinsics[0] + t[:,None,None]*intrinsics[1]
+    ks = (1-t[:,None,None])*intrinsics[0] + t[:,None,None]*intrinsics[-1]
     extr[0],extr[-1] = a,b
     return extr,ks
 
@@ -192,7 +216,7 @@ def save_zoom_video(points, colors, cameras, intrinsics, image_hw, path, frame_c
                 frame = cv2.copyMakeBorder(frame,0,h%2,0,w%2,cv2.BORDER_CONSTANT)
             writer.write(frame)
             if i == 0 or (i+1)%10 == 0 or i+1 == frame_count:
-                print(f"[Point-cloud long-to-mid] {i+1}/{frame_count}",flush=True)
+                print(f"[Point-cloud zoom] {i+1}/{frame_count}",flush=True)
     finally:
         writer.release()
     if not path.is_file() or path.stat().st_size == 0:
@@ -203,8 +227,10 @@ def save_zoom_video(points, colors, cameras, intrinsics, image_hw, path, frame_c
 
 
 def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
-    paths = select_lens_images(image_paths)
-    images = {Path(path).name:load_rgb(path) for path in paths}
+    names = ("long.jpg","mid.jpg","close.jpg")
+    selected = select_lens_images(image_paths,active_names=names)
+    by_name = {Path(path).name:path for path in selected}
+    images = {name:load_rgb(by_name[name]) for name in names}
     if prediction.depth.shape[0] != 1 or prediction.extrinsics.shape[0] != 1:
         raise ValueError("Expected depth prediction on long.jpg only")
     depth = np.asarray(prediction.depth[0],dtype=np.float32)
@@ -216,22 +242,29 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     # Nested DA3 scales BOTH depth and extrinsic translations. Unlike its Gaussian
     # output (created before that scaling), these must be used together directly.
     long_native_k = resize_intrinsics(long_k,hw,images["long.jpg"].shape[:2])
-    try:
-        mid_k,relative_r,alignment = match_lens(images["long.jpg"],images["mid.jpg"],long_native_k)
-    except (ValueError,cv2.error) as error:
-        with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:
-            json.dump(dict(status="failed",stage="mid alignment",error=str(error),
-                           diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
-        raise
-    cameras = np.stack([long_e,relative_r@long_e])
-    pixel_ks = np.stack([long_native_k,mid_k])
+    cameras,pixel_ks,alignment = [long_e],[long_native_k],{}
+    for name in names[1:]:
+        try:
+            k,relative_r,alignment[name] = match_lens(images["long.jpg"],images[name],long_native_k)
+        except (ValueError,cv2.error) as error:
+            with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:
+                json.dump(dict(status="failed",stage=f"{name} alignment",error=str(error),
+                               completed_matches=alignment,
+                               diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
+            raise
+        cameras.append(relative_r@long_e)
+        pixel_ks.append(k)
+    cameras,pixel_ks = np.stack(cameras),np.stack(pixel_ks)
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
                           for name,k in zip(images,pixel_ks)])
-    baseline,baseline_rgb,points,colors,stats = build_cloud(depth,long_k,cameras,pixel_ks,images)
+    baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
+        depth,long_k,cameras,pixel_ks,images,return_stages=True)
+    mid_points,mid_colors = stages["mid"]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
     save_xyzrgb(baseline,baseline_rgb,output_dir/"long_only.ply")
-    save_xyzrgb(points,colors,output_dir/"long_mid.ply")
+    save_xyzrgb(mid_points,mid_colors,output_dir/"long_mid.ply")
+    save_xyzrgb(points,colors,output_dir/"long_mid_close.ply")
     np.save(output_dir/"long_depth.npy",depth)
     valid = np.isfinite(depth)&(depth > 0)
     low,high = np.percentile(depth[valid],[1,99])
@@ -245,21 +278,23 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     for name,e,k in zip(images,cameras,render_ks):
         stem = Path(name).stem
         original,_ = render_points(baseline,baseline_rgb,e,k,hw)
+        mid_render,_ = render_points(mid_points,mid_colors,e,k,hw)
         fused,rendered_depth = render_points(points,colors,e,k,hw)
         Image.fromarray(fused).save(preview/f"{stem}.png")
         Image.fromarray(original).save(preview/f"{stem}_long_only.png")
+        Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
         Image.fromarray((np.isfinite(rendered_depth)*255).astype(np.uint8)).save(preview/f"{stem}_coverage.png")
         np.save(preview/f"{stem}_depth.npy",rendered_depth)
         reference = Image.fromarray(images[name]).resize((hw[1],hw[0]),Image.Resampling.LANCZOS)
-        panels = [reference,Image.fromarray(original),Image.fromarray(fused)]
-        comparison = Image.new("RGB",(3*hw[1],hw[0]+24))
+        panels = [reference,Image.fromarray(original),Image.fromarray(mid_render),Image.fromarray(fused)]
+        comparison = Image.new("RGB",(4*hw[1],hw[0]+24))
         draw = ImageDraw.Draw(comparison)
-        for i,(label,panel) in enumerate(zip(["input","long depth + long RGB","long depth + mid RGB"],panels)):
+        for i,(label,panel) in enumerate(zip(["input","long only","long + mid","long + mid + close"],panels)):
             comparison.paste(panel,(i*hw[1],24))
             draw.text((i*hw[1]+4,5),label,fill="white")
         comparison.save(preview/f"{stem}_compare.png")
         coverage[stem] = float(np.isfinite(rendered_depth).mean())
-    save_zoom_video(points,colors,cameras,render_ks,hw,output_dir/"long_to_mid.mp4",frame_count)
+    save_zoom_video(points,colors,cameras,render_ks,hw,output_dir/"long_to_close.mp4",frame_count)
     stats.update(status="ok",infer_gs=False,input_names=list(images),depth_hw=list(hw),alignment=alignment,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
                  intrinsics_render=render_ks.tolist(),coverage=coverage,

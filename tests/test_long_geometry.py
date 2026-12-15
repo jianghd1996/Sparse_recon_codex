@@ -264,7 +264,7 @@ class LongGeometryTest(unittest.TestCase):
             return prediction,None
         def pointcloud(pred,images,directory,frame_count):
             calls["pointcloud"] = pred,images,directory,frame_count
-            return dict(total_points=80,long_points=80,mid_points=0,coverage={})
+            return dict(total_points=80,long_points=80,mid_points=0,close_points=0,coverage={})
         modules = {name:ModuleType(name) for name in [
             "depth_anything_3", "depth_anything_3.utils",
             "depth_anything_3.utils.long_geometry", "depth_anything_3.utils.depth_pointcloud"]}
@@ -286,7 +286,7 @@ class LongGeometryTest(unittest.TestCase):
         self.assertIsNone(calls["forward"][1]["export_dir"])
         self.assertEqual(calls["forward"][1]["export_format"],"mini_npz")
         self.assertIs(calls["pointcloud"][0],prediction)
-        self.assertEqual([Path(path).name for path in calls["pointcloud"][1]],["long.jpg","mid.jpg"])
+        self.assertEqual([Path(path).name for path in calls["pointcloud"][1]],["close.jpg","long.jpg","mid.jpg"])
         self.assertEqual(calls["pointcloud"][-1],5)
 
     def test_colmap_single_geometry_three_inputs_and_405_planned_cameras(self):
