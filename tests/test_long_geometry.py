@@ -202,6 +202,50 @@ class LongGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(dc_rgb * 255, prediction.processed_images.reshape(-1,3), atol=1)
         self.assertGreater(prediction.processed_images.max(), 200)
 
+    def test_fused_ply_roundtrip_all_attributes_and_chunk_boundaries(self):
+        prediction = self.make_prediction()
+        gs = prediction.gaussians
+        gs.harmonics[:] = np.arange(gs.harmonics.size).reshape(gs.harmonics.shape) / 1000
+        gs.scales[:] = [.01, .02, .03]
+        gs.opacities[:] = np.linspace(0, 1, 80)
+        snapshots = {name: np.asarray(getattr(gs, name)).copy()
+                     for name in ["means", "scales", "rotations", "opacities", "harmonics"]}
+        with tempfile.TemporaryDirectory() as temp, patch.object(lg, "CHUNK_SIZE", 7):
+            path = Path(temp) / "da3_fused.ply"
+            self.assertEqual(lg.save_fused_gaussians(gs, path), str(path))
+            header, payload = path.read_bytes().split(b"end_header\n", 1)
+            self.assertIn(b"element vertex 80", header)
+            self.assertIn(b"format binary_little_endian 1.0", header)
+            names = [line.decode().split()[-1] for line in header.splitlines()
+                     if line.startswith(b"property float ")]
+            vertices = np.frombuffer(payload, dtype=[(name, "<f4") for name in names])
+            self.assertEqual(len(vertices), 80)  # No pruning / densification.
+            for i, name in enumerate(["x", "y", "z"]):
+                np.testing.assert_allclose(vertices[name], gs.means[0,:,i])
+                np.testing.assert_allclose(vertices[f"scale_{i}"], np.log(gs.scales[0,:,i]))
+                np.testing.assert_allclose(vertices[f"f_dc_{i}"], gs.harmonics[0,:,i,0])
+            rest = gs.harmonics[0,:,:,1:].reshape(80, -1)
+            for i in range(rest.shape[1]):
+                np.testing.assert_allclose(vertices[f"f_rest_{i}"], rest[:,i])
+            for i in range(4):
+                np.testing.assert_allclose(vertices[f"rot_{i}"], gs.rotations[0,:,i])
+            decoded_opacity = 1 / (1 + np.exp(-vertices["opacity"]))
+            np.testing.assert_allclose(decoded_opacity, np.clip(gs.opacities[0], 1e-6, 1-1e-6),
+                                       atol=1e-7)
+        for name, original in snapshots.items():
+            np.testing.assert_array_equal(getattr(gs, name), original)
+
+    def test_invalid_gaussian_export_preserves_previous_file(self):
+        gs = self.make_prediction().gaussians
+        gs.scales[0,20,0] = np.nan
+        with tempfile.TemporaryDirectory() as temp, patch.object(lg, "CHUNK_SIZE", 7):
+            path = Path(temp) / "da3_fused.ply"
+            path.write_bytes(b"previous valid file")
+            with self.assertRaises(ValueError):
+                lg.save_fused_gaussians(gs, path)
+            self.assertEqual(path.read_bytes(), b"previous valid file")
+            self.assertFalse(path.with_suffix(".ply.tmp").exists())
+
     def test_wrapper_only_long_forward_and_three_camera_export(self):
         # Execute actual infer body with model/export spies, without importing DA3 / CUDA.
         tree = ast.parse((ROOT / "DA3/run_da3_full_crop_dev.py").read_text())
@@ -239,6 +283,10 @@ class LongGeometryTest(unittest.TestCase):
             modules[name] = ModuleType(name)
         modules["depth_anything_3.utils.named_lens_trajectories"].validate_lens_names = lambda x:None
         modules["depth_anything_3.utils.long_geometry"].prepare_long_geometry = prepare
+        def save_fused(gs, path):
+            calls["fused_ply"] = (gs, path)
+            return str(path)
+        modules["depth_anything_3.utils.long_geometry"].save_fused_gaussians = save_fused
         modules["depth_anything_3.utils.export.gs"].export_to_gs_video = export
         with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, modules):
             for name in ["long.jpg", "mid.jpg", "close.jpg"]:
@@ -256,6 +304,8 @@ class LongGeometryTest(unittest.TestCase):
             geometry_result = scope["infer"](SimpleNamespace(model=model, device="cpu"), args)
             self.assertIsNone(geometry_result)
             self.assertNotIn("export", calls)  # no planner / rasterizer / trajectory rendering
+            self.assertEqual(calls["fused_ply"][1].name, "da3_fused.ply")
+            self.assertIs(calls["fused_ply"][0], prediction.gaussians)
             self.assertIsNone(calls["save_render_result"])
             self.assertEqual(calls["save"]["input_cameras"][0].shape, (3,3,4))
             calls = video_calls

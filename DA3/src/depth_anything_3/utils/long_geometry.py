@@ -27,6 +27,63 @@ CHUNK_SIZE = 131072
 SH_C0 = 0.28209479177387814
 
 
+def save_fused_gaussians(gaussians, output_path):
+    """Write standard binary 3DGS PLY with all fused SH bands, without optimization.
+
+    DA3 stores activated scales / opacities. PLY uses log-scales and opacity
+    logits; positions and wxyz rotations remain in the original world frame.
+    No confidence, opacity, depth or border pruning is applied.
+    """
+    count = gaussians.means.shape[1]
+    if (gaussians.means.shape != (1, count, 3) or
+            gaussians.scales.shape != (1, count, 3) or
+            gaussians.rotations.shape != (1, count, 4) or
+            gaussians.harmonics.shape[:3] != (1, count, 3) or
+            gaussians.opacities.shape[:2] != (1, count) or
+            np.prod(gaussians.opacities.shape[2:], dtype=int) != 1):
+        raise ValueError("Expected one scene of 3D Gaussians with scalar opacity")
+    bands = gaussians.harmonics.shape[-1]
+    if bands < 1 or int(np.sqrt(bands)) ** 2 != bands:
+        raise ValueError(f"Invalid SH coefficient count: {bands}")
+    fields = ["x", "y", "z", "nx", "ny", "nz"]
+    fields += [f"f_dc_{i}" for i in range(3)]
+    fields += [f"f_rest_{i}" for i in range(3 * (bands - 1))]
+    fields += ["opacity"] + [f"scale_{i}" for i in range(3)] + [f"rot_{i}" for i in range(4)]
+    header = ["ply", "format binary_little_endian 1.0",
+              "comment DA3 geometry with projected lens colors; no 3DGS optimization",
+              f"element vertex {count}"]
+    header += [f"property float {name}" for name in fields]
+    header += ["end_header", ""]
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_suffix(output_path.suffix + ".tmp")
+    try:
+        with open(temporary, "wb") as file:
+            file.write("\n".join(header).encode("ascii"))
+            for start in range(0, count, CHUNK_SIZE):
+                stop = min(start + CHUNK_SIZE, count)
+                def array(name):
+                    return getattr(gaussians, name)[0, start:stop].detach().float().cpu().numpy()
+                means, scales, rotations = array("means"), array("scales"), array("rotations")
+                sh, opacity = array("harmonics"), array("opacities").reshape(-1, 1)
+                if (not all(np.isfinite(a).all() for a in (means, scales, rotations, sh, opacity)) or
+                        (scales <= 0).any() or (opacity < 0).any() or (opacity > 1).any() or
+                        (np.linalg.norm(rotations, axis=1) < 1e-8).any()):
+                    raise ValueError("Invalid Gaussian parameters; refusing to write a corrupt PLY")
+                opacity = np.clip(opacity, 1e-6, 1 - 1e-6)
+                values = np.concatenate([
+                    means, np.zeros_like(means), sh[:, :, 0],
+                    sh[:, :, 1:].reshape(stop - start, -1),
+                    np.log(opacity) - np.log1p(-opacity), np.log(scales), rotations,
+                ], axis=1)
+                np.asarray(values, dtype="<f4").tofile(file)
+        temporary.replace(output_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return str(output_path)
+
+
 class LensAlignmentError(ValueError):
     def __init__(self, message, diagnostics):
         super().__init__(message)

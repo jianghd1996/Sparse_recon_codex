@@ -72,7 +72,7 @@ class GeometryOnlyPipelineTest(unittest.TestCase):
                      "use_view_extrapolation"]:
             self.assertFalse(config[name])
         self.assertTrue(config["run_DA3"])
-        self.assertTrue(config["run_3dgs_iter"])
+        self.assertFalse(config["run_3dgs_iter"])  # default preview saves the unoptimized fused PLY
 
 
 if __name__ == "__main__":

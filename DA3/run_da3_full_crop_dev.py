@@ -379,7 +379,7 @@ class run_DA3(object):
         logger.info(f"load DA3 to gpu. Time: {end_time - start_time} seconds")
 
         start_time = time.time()
-        from depth_anything_3.utils.long_geometry import prepare_long_geometry
+        from depth_anything_3.utils.long_geometry import prepare_long_geometry, save_fused_gaussians
 
         # No multi-view inference / triangulation: mid and close supply texture only.
         long_image = next(path for path in images if Path(path).name == "long.jpg")
@@ -390,6 +390,9 @@ class run_DA3(object):
         if isinstance(prediction, tuple):
             prediction = prediction[0]
         cameras, intrinsics, diagnostics = prepare_long_geometry(prediction, images, gs_render_path)
+        fused_ply = save_fused_gaussians(
+            prediction.gaussians, Path(gs_render_path) / "da3_fused.ply")
+        logger.info(f"Saved unoptimized DA3 + projected colors: {fused_ply}")
         for name in ("mid.jpg", "close.jpg"):
             stats = diagnostics[name]
             logger.info(f"[long geometry] {name}: matches={stats['matches']}, "

@@ -1,7 +1,9 @@
 # Three-lens trajectory experiment
 
 Current default: **long.jpg-only DA3 geometry plus mid/close projected
-texture fusion, then 3DGS from the three original images**. Video generation
+texture fusion, exported directly as `3dgs_render/da3_fused.ply`**.
+3DGS optimization is disabled by default; enable `run_3dgs_iter` to optimize
+from the three original images afterward. Video generation
 and trajectory rendering are disabled; the trajectory description below applies
 only if explicitly re-enabling `run_gen_video=true`. See [long-geometry-texture-fusion.md](long-geometry-texture-fusion.md)
 for matching assumptions, diagnostics and tuning constants.

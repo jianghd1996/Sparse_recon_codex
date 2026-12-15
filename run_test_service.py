@@ -57,7 +57,7 @@ if __name__ == "__main__":
                     "video_warmup_sizes":[[1920,1088]],
                 "world_size":2,
 
-                "run_3dgs_iter":true
+                "run_3dgs_iter":false
                 }"""
     
     if os.path.exists(json_str):

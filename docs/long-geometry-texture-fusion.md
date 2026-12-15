@@ -1,8 +1,11 @@
 # Single-long geometry and three-lens texture fusion
 
 This experiment is enabled directly on `experiment/three-lens-trajectories`.
-The run entry point now defaults to **geometry + 3DGS only**: `run_DA3=true`,
-`run_3dgs_iter=true`, `run_gen_video=false`, `run_livephoto=false`. Put exactly
+The run entry point now defaults to **unoptimized fused Gaussian preview**:
+`run_DA3=true`, `run_3dgs_iter=false`, `run_gen_video=false`, `run_livephoto=false`.
+The complete Gaussian result is saved to `<case>/3dgs_render/da3_fused.ply`
+immediately after projection-color fusion, before any optional optimization.
+Set `run_3dgs_iter=true` only when additionally testing 3DGS optimization. Put exactly
 `long.jpg`, `mid.jpg`, `close.jpg` in the input image directory. No diffusion
 video model, trajectory planning or trajectory rasterization runs in this mode.
 Enable `run_DA3` to regenerate geometry and camera metadata; old cached DA3
@@ -30,12 +33,23 @@ results do not exercise the new path.
 5. Update color SH coefficients (DC only in fused regions), keeping means,
    scales, rotations, opacities and Gaussian count unchanged. The same fused
    colors initialize the COLMAP point cloud.
-6. Export only the three calibrated input cameras and the fused point cloud.
-   Copy the three true inputs into `geometry_recon/image`, with COLMAP under
+6. Save the full unoptimized Gaussian PLY, including world positions, all SH
+   coefficients (DC and higher bands), scales, wxyz rotations and opacity. The
+   binary little-endian 3DGS layout stores log-scales and opacity logits. Only
+   exact opacity endpoints are clamped to finite logits; there is no Gaussian
+   pruning, recentering, scene rescaling, opacity boost or optimization. Export
+   is chunked and replaces the PLY only after successful writing.
+7. Export only the three calibrated input cameras and the fused point cloud.
+   When optimization is enabled, copy the three true inputs into
+   `geometry_recon/image`, with COLMAP under
    `geometry_recon/sparse/0`. Optimize 3DGS using exactly these three images,
    without generated frames or additional sampling. This directory is separate
    from previous `gen_video` caches. Pixel-space intrinsics remain consistently
    scaled for processing and reconstruction export.
+
+The Gaussian PLY is independent of `geometry_recon/sparse/0/points3D.ply`,
+which is only a colored point cloud for reconstruction initialization. Re-running
+DA3 overwrites `da3_fused.ply` with the latest fused result.
 
 The former five 81-frame trajectories remain available only when explicitly
 re-enabling `run_gen_video=true`; that mode retains the old `gen_video` directory.
