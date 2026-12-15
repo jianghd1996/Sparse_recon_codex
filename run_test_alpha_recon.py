@@ -3,6 +3,11 @@ import json
 import os
 from pathlib import Path
 
+# This is a single-GPU pipeline. GPU 7 is unavailable on the server; default to
+# physical GPU 2. Establish visibility BEFORE any torch import.
+# An explicit shell mask (e.g. CUDA_VISIBLE_DEVICES=4) is preserved unchanged.
+os.environ.setdefault('CUDA_VISIBLE_DEVICES','2')
+
 from pipeline_service_alpha_recon import SparseRecon
 
 
@@ -14,9 +19,11 @@ if __name__ == '__main__':
         "include_input_images":true,
         "da3_process_res":540,
         "max_init_points":300000,
-        "run_3dgs_iter":true
+        "run_3dgs_iter":true,
+        "device":"cuda:0"
     }'''
     recon = SparseRecon(json.loads(json_str))
+    recon.prepare_device()  # fail once before spending time on any alpha video
     work_dir = '/mnt/DataPart/PrivateSpace/jianghongda/data/00_1209_long_mid_short/'
     run_list = os.listdir(work_dir)
     run_list = []

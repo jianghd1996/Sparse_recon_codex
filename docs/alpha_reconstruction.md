@@ -70,3 +70,29 @@ This is a feasibility experiment: a shared-center zoom sequence has no new
 translational parallax. Any depth and newly estimated camera translations depend
 on DA3 priors, not additional observed stereo geometry. Reconstruction quality
 must be judged from the server's output, especially away from the zoom path.
+
+## GPU selection and initialization
+
+This pipeline uses a single GPU. The entry sets `CUDA_VISIBLE_DEVICES=2` only
+when that variable is absent, before importing pipeline/model modules. An
+explicit shell selection is preserved, for example:
+
+```bash
+CUDA_VISIBLE_DEVICES=4 python run_test_alpha_recon.py
+```
+
+Keep the JSON `device` as `"cuda:0"`: it refers to the first **visible** device,
+not the physical GPU number from nvidia-smi. Initialization/allocation is checked
+once before the batch starts, so CUDA errors no longer waste alpha rendering
+for each case. Direct pipeline callers are also checked before video generation;
+they should set their visibility in the shell before Python starts.
+
+If you see a lazy CUDA initialization assertion such as `device=7, num_gpus=7`,
+restart Python and expose only one known-working GPU. This error indicates an
+inconsistent device enumeration/index during initialization; it is not evidence
+of an alpha renderer, DA3 OOM, or NCCL communication failure. If a single-device
+process still fails, inspect that GPU/driver state with nvidia-smi. The code does
+not attempt to repair the driver or silently switch to another GPU.
+
+The server GPU 7 is known faulty. Use a working physical GPU from 2 through 6;
+the default is physical GPU 2. No NCCL or multi-GPU parallelism is used here.

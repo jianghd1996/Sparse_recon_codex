@@ -1,11 +1,13 @@
 import importlib.util
 import json
+import os
+import runpy
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace,ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 
 import numpy as np
 from PIL import Image
@@ -91,7 +93,7 @@ class AlphaReconstructionTest(unittest.TestCase):
     def test_fresh_case_bootstraps_only_source_camera_then_reestimates_video(self):
         with tempfile.TemporaryDirectory() as temp:
             case,k,ks,es = self.scene(Path(temp),cached=False)
-            pipeline = SparseRecon(dict(sample_count=3,video_length=5,run_3dgs_iter=False,max_init_points=100))
+            pipeline = SparseRecon(dict(sample_count=3,video_length=5,run_3dgs_iter=False,max_init_points=100,device='cpu'))
             calls = []
             def predict(paths,res):
                 calls.append((list(paths),res))
@@ -109,7 +111,7 @@ class AlphaReconstructionTest(unittest.TestCase):
     def test_da3_failure_does_not_run_reconstruction_and_report_is_failed(self):
         with tempfile.TemporaryDirectory() as temp:
             case,_,_,_ = self.scene(Path(temp))
-            pipeline = SparseRecon(dict(sample_count=2,video_length=3))
+            pipeline = SparseRecon(dict(sample_count=2,video_length=3,device='cpu'))
             with patch.object(pipeline,'_predict',side_effect=RuntimeError('simulated OOM')),patch.object(pipeline,'_reconstruct') as dense:
                 with self.assertRaisesRegex(RuntimeError,'simulated OOM'):
                     pipeline(case)
@@ -177,6 +179,53 @@ class AlphaReconstructionTest(unittest.TestCase):
         self.assertNotIn('extrinsics',calls['kwargs'])
         self.assertNotIn('intrinsics',calls['kwargs'])
         self.assertEqual(calls['moves'][-1][0],('cpu',))
+
+    def fake_torch(self, count=1, init_error=None):
+        import torch
+        cuda = SimpleNamespace(device_count=Mock(return_value=count),set_device=Mock(),
+            init=Mock(side_effect=init_error),synchronize=Mock(),get_device_name=Mock(return_value='test GPU'))
+        return SimpleNamespace(device=torch.device,cuda=cuda,empty=Mock(return_value=object()))
+
+    def test_cuda_preflight_initializes_requested_logical_device_once(self):
+        fake = self.fake_torch()
+        pipeline = SparseRecon(dict(device='cuda:0'))
+        with patch.dict(sys.modules,{'torch':fake}),patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'4'}):
+            pipeline.prepare_device()
+            pipeline.prepare_device()
+            self.assertTrue(pipeline._device_ready)
+            fake.cuda.set_device.assert_called_once_with(0)
+            fake.cuda.init.assert_called_once()
+            fake.empty.assert_called_once_with(1,device='cuda:0')
+            os.environ['CUDA_VISIBLE_DEVICES'] = '5'
+            with self.assertRaisesRegex(RuntimeError,'changed after initialization'):
+                pipeline.prepare_device()
+
+    def test_lazy_cuda_error_is_reported_before_any_alpha_video_is_rendered(self):
+        fake = self.fake_torch(count=8,init_error=RuntimeError('device=7, num_gpus=7'))
+        pipeline = SparseRecon(dict(device='cuda:0'))
+        with tempfile.TemporaryDirectory() as temp,patch.dict(sys.modules,{'torch':fake}),             patch.dict(os.environ,{'CUDA_VISIBLE_DEVICES':'0,1,2,3,4,5,6,7'}),             patch.object(pipeline,'_sources') as sources:
+            with self.assertRaisesRegex(RuntimeError,'Start a NEW Python process'):
+                pipeline(temp)
+            sources.assert_not_called()
+            self.assertFalse((Path(temp)/'alpha_reconstruction/alpha.mp4').exists())
+            report = json.loads((Path(temp)/'alpha_reconstruction/run_report.json').read_text())
+            self.assertEqual(report['stage'],'cuda_initialization')
+            self.assertEqual(report['status'],'failed')
+        self.assertFalse(pipeline._device_ready)
+
+    def test_out_of_range_logical_gpu_is_rejected_without_cuda_initialization(self):
+        fake = self.fake_torch(count=1)
+        pipeline = SparseRecon(dict(device='cuda:7'))
+        with patch.dict(sys.modules,{'torch':fake}):
+            with self.assertRaisesRegex(RuntimeError,'outside available indices'):
+                pipeline.prepare_device()
+        fake.cuda.init.assert_not_called()
+
+    def test_entry_sets_default_mask_and_preserves_explicit_shell_selection(self):
+        for initial,expected in [({},'2'),({'CUDA_VISIBLE_DEVICES':'4,5'},'4,5')]:
+            with patch.dict(os.environ,initial,clear=True):
+                runpy.run_path(str(ROOT/'run_test_alpha_recon.py'),run_name='entry_import_test')
+                self.assertEqual(os.environ['CUDA_VISIBLE_DEVICES'],expected)
 
     def test_sampling_configuration_rejects_too_many_frames(self):
         with self.assertRaises(ValueError):

@@ -1,6 +1,7 @@
 """Three photos -> alpha zoom -> fresh multi-frame DA3 -> existing 3DGS optimizer."""
 import gc
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -22,13 +23,59 @@ class SparseRecon:
         supplied = json.loads(json_args) if isinstance(json_args,str) else (json_args or {})
         self.args = dict(sample_count=40,video_length=161,video_fps=24,end_zoom=1.25,
                          include_input_images=True,da3_process_res=540,max_init_points=300000,
-                         confidence_percentile=20,run_3dgs_iter=True,image_subdir=None,device='cuda')
+                         confidence_percentile=20,run_3dgs_iter=True,image_subdir=None,device='cuda:0')
         self.args.update(supplied)
         if self.args['sample_count'] < 2 or self.args['video_length'] < self.args['sample_count']:
             raise ValueError('Require 2 <= sample_count <= video_length')
         self._da3 = None
+        self._device_ready = False
+        self._cuda_visible_devices = None
+
+    def prepare_device(self):
+        """Initialize once before alpha rendering; CUDA failures abort the batch early.
+
+        Device indices are logical indices AFTER CUDA_VISIBLE_DEVICES filtering.
+        Only the entrypoint sets its default visibility, before importing torch.
+        """
+        if self._device_ready:
+            if self.args['device'] != 'cpu' and os.environ.get('CUDA_VISIBLE_DEVICES') != self._cuda_visible_devices:
+                raise RuntimeError('CUDA_VISIBLE_DEVICES changed after initialization; restart Python with a fixed device mask')
+            return
+        if self.args['device'] == 'cpu':
+            self._device_ready = True
+            return
+        import torch
+        device = torch.device(self.args['device'])
+        if device.type != 'cuda':
+            raise ValueError('This experiment supports cpu or cuda devices')
+        index = 0 if device.index is None else device.index
+        visible = os.environ.get('CUDA_VISIBLE_DEVICES','<unset>')
+        count = torch.cuda.device_count()
+        print(f'[Alpha recon CUDA] CUDA_VISIBLE_DEVICES={visible}; requested=cuda:{index}; '
+              f'torch_device_count={count}',flush=True)
+        try:
+            if count < 1 or index < 0 or index >= count:
+                raise RuntimeError(f'logical cuda:{index} is outside available indices 0..{count-1}')
+            torch.cuda.set_device(index)
+            torch.cuda.init()
+            # Exercise real allocation, not only the NVML-based device count.
+            probe = torch.empty(1,device=f'cuda:{index}')
+            torch.cuda.synchronize(index)
+            del probe
+            name = torch.cuda.get_device_name(index)
+        except Exception as error:
+            raise RuntimeError(
+                f'CUDA initialization failed before alpha rendering: mask={visible}, logical=cuda:{index}, '
+                f'reported_count={count}. Start a NEW Python process with exactly one healthy GPU, e.g. '
+                f'CUDA_VISIBLE_DEVICES=2 python run_test_alpha_recon.py, and keep device="cuda:0". '
+                f'If it still fails, check that GPU with nvidia-smi. Original error: {error}') from error
+        self.args['device'] = f'cuda:{index}'
+        self._cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
+        self._device_ready = True
+        print(f'[Alpha recon CUDA] ready: {self.args["device"]} ({name})',flush=True)
 
     def _predict(self, paths, process_res):
+        self.prepare_device()
         import torch
         if self._da3 is None:
             from DA3.run_da3_full_crop_dev import run_DA3
@@ -102,7 +149,7 @@ class SparseRecon:
         image_dir = output/'image'
         image_dir.mkdir(exist_ok=True)
         export_dir = Path(export_dir) if export_dir else case/'export_alpha_reconstruction'
-        report = dict(status='running',stage='source_calibration',timings={},settings=self.args,
+        report = dict(status='running',stage='cuda_initialization',timings={},settings=self.args,
                       limitation='same-center zoom has no new translational parallax')
         started = time.perf_counter()
         def save_report():
@@ -110,6 +157,8 @@ class SparseRecon:
                 json.dump(report,file,indent=2)
         save_report()
         try:
+            self.prepare_device()
+            report['stage'] = 'source_calibration'
             stage_started = time.perf_counter()
             images,cameras,ks,source = self._sources(case,output)
             report['source_calibration'] = source
