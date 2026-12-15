@@ -19,6 +19,27 @@ pc = importlib.import_module("depth_anything_3.utils.depth_pointcloud")
 
 
 class DepthPointCloudTest(unittest.TestCase):
+    def test_native_depth_upsampling_keeps_edges_holes_and_intrinsic_geometry(self):
+        y,x = np.indices((4,5))
+        depth = (4+x*.01+y*.01).astype(np.float32)
+        native = pc.upsample_depth(depth,(8,15))
+        self.assertEqual(native.shape,(8,15))
+        self.assertAlmostEqual(native[1,3],4.015,places=5)
+        k = np.array([[8.,0,2],[0,9.,1.5],[0,0,1.]])
+        native_k = pc.resize_intrinsics(k,(4,5),(8,15))
+        low_uv = np.array([[1.,1.],[3.,2.]])
+        high_uv = low_uv*[3,2]
+        z = depth[low_uv[:,1].astype(int),low_uv[:,0].astype(int)]
+        e = np.eye(4)[:3]
+        np.testing.assert_allclose(pc.unproject(low_uv,z,k,e),
+                                   pc.unproject(high_uv,z,native_k,e))
+        depth[:,:2] = 2.
+        depth[:,2:] = 20.
+        depth[1,0] = np.nan
+        up = pc.upsample_depth(depth,(8,15))
+        self.assertTrue(np.isnan(up[2,0]))
+        valid = up[np.isfinite(up)]
+        self.assertTrue((np.isclose(valid,2)|np.isclose(valid,20)).all())
     def test_close_alignment_composes_through_mid_with_same_optical_center(self):
         images = {name:np.full((8,8,3),value,np.uint8)
                   for name,value in [("long.jpg",1),("mid.jpg",2),("close.jpg",3)]}
@@ -178,6 +199,8 @@ class DepthPointCloudTest(unittest.TestCase):
 
     def test_full_depth_only_outputs_and_real_video_roundtrip(self):
         depth,k,cameras,ks,images = self.scene(three_lenses=True)
+        images["mid.jpg"] = cv2.resize(images["mid.jpg"],(48,40))
+        images["close.jpg"] = cv2.resize(images["close.jpg"],(32,24))
         # Depth and translation already share metric scale. A bogus Gaussian scale
         # conversion would place points at a different world-space origin.
         e = np.eye(4)[:3]
@@ -186,7 +209,7 @@ class DepthPointCloudTest(unittest.TestCase):
                                      is_metric=True,scale_factor=7.)
         # No gaussians attribute exists: the complete pipeline must work without it.
         def match(base,target,base_k):
-            mid_k = base_k.copy()
+            mid_k = pc.resize_intrinsics(base_k,base.shape[:2],target.shape[:2])
             mid_k[:2,:2] *= 4 if target[0,0,1] > 100 else 2
             return mid_k,np.eye(3),dict(inliers=80,matches=90,median_error_px=.1)
         with tempfile.TemporaryDirectory() as temp:
@@ -198,26 +221,38 @@ class DepthPointCloudTest(unittest.TestCase):
             with patch.object(pc,"match_lens",side_effect=match):
                 stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5)
             out = Path(temp)/"output"
-            for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth.png",
+            for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth_native.npy","long_depth.png",
                          "long_to_close.mp4","long_to_close.json","pointcloud_stats.json"]:
                 self.assertTrue((out/name).is_file(),name)
             for name in ["long","mid","close"]:
                 self.assertTrue((out/"preview"/f"{name}_compare.png").is_file())
+                with Image.open(out/"preview"/f"{name}.png") as rendered:
+                    self.assertEqual(rendered.size,images[name+".jpg"].shape[1::-1])
             self.assertFalse(stats["infer_gs"])
             self.assertEqual(stats["input_names"],["long.jpg","mid.jpg","close.jpg"])
             self.assertEqual(stats["extrinsics"][0][2][3],-3)
             capture = cv2.VideoCapture(str(out/"long_to_close.mp4"))
             count = 0
             try:
-                while capture.read()[0]:
+                while True:
+                    ok,frame = capture.read()
+                    if not ok:
+                        break
+                    self.assertEqual(frame.shape[:2],images["long.jpg"].shape[:2])
                     count += 1
             finally:
                 capture.release()
-            self.assertEqual(count,5)
+            self.assertEqual(count,9)  # original 5-frame path now plays about 2x slower
             np.testing.assert_allclose(np.load(out/"long_depth.npy"),depth)
+            self.assertEqual(np.load(out/"long_depth_native.npy").shape,(64,80))
+            self.assertEqual(stats["long_points"],64*80)
+            self.assertEqual(stats["depth_hw"],list(depth.shape))
+            self.assertEqual(stats["native_depth_hw"],[64,80])
+            self.assertEqual(stats["video_frames"],9)
             camera_path = json.loads((out/"long_to_close.json").read_text())
-            np.testing.assert_allclose(camera_path["intrinsics"][0],k)
-            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],k[:2,:2]*4)
+            native_k = pc.resize_intrinsics(k,depth.shape,(64,80))
+            np.testing.assert_allclose(camera_path["intrinsics"][0],native_k)
+            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],native_k[:2,:2]*4)
 
 
 if __name__ == "__main__":

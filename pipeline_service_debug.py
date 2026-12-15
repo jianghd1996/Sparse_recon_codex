@@ -458,7 +458,7 @@ class SparseRecon:
         # 预处理信息
         self.init_recon(work_dir)
 
-        logger.info(align_images_resolution(self.img_path, os.path.join(work_dir, "image_ori")))
+        logger.info("Depth point-cloud inputs: retain each original image resolution; no minimum-size alignment")
                 
         img1st = cv2.imread(os.path.join(self.img_path, self.list_imgs[0]))
         source_height, source_width, _ = img1st.shape

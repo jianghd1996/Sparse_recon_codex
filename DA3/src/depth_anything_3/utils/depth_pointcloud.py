@@ -14,6 +14,43 @@ MAX_MID_POINTS = 1_000_000
 MAX_CLOSE_POINTS = 1_000_000
 MAX_RELATIVE_DEPTH_JUMP = 0.05
 POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
+VIDEO_SLOWDOWN = 2.0  # preserve FPS, increase sampled frames along the same camera path
+
+
+def upsample_depth(depth, target_hw):
+    """Edge-aware depth resizing consistent with K' = diag(sx,sy,1) K.
+
+    Interpolate only continuous valid cells; elsewhere retain the nearest source
+    sample, including its invalid state. This adds samples, not estimated detail.
+    """
+    depth = np.asarray(depth,dtype=np.float32)
+    sh,sw = depth.shape
+    th,tw = map(int,target_hw)
+    if (sh,sw) == (th,tw):
+        return depth.copy()
+    if min(sh,sw) < 2 or min(th,tw) < 1:
+        raise ValueError("Depth resizing requires source dimensions >=2 and positive target size")
+    x = np.clip(np.arange(tw,dtype=np.float64)*sw/tw,0,sw-1)
+    x0 = np.minimum(np.floor(x).astype(int),sw-2)
+    xn = np.rint(x).astype(int)
+    ax = x-x0
+    output = np.empty((th,tw),np.float32)
+    for start in range(0,th,128):
+        stop = min(start+128,th)
+        y = np.clip(np.arange(start,stop,dtype=np.float64)*sh/th,0,sh-1)
+        y0 = np.minimum(np.floor(y).astype(int),sh-2)
+        yn = np.rint(y).astype(int)
+        ay = (y-y0)[:,None]
+        corners = np.stack([depth[y0[:,None],x0],depth[y0[:,None],x0+1],
+                            depth[y0[:,None]+1,x0],depth[y0[:,None]+1,x0+1]],axis=-1)
+        continuous = (np.isfinite(corners).all(-1) & (corners.min(-1) > 0) &
+                      ((corners.max(-1)-corners.min(-1)) <=
+                       MAX_RELATIVE_DEPTH_JUMP*corners.mean(-1)))
+        interpolated = ((1-ax)*(1-ay)*corners[...,0] + ax*(1-ay)*corners[...,1] +
+                        (1-ax)*ay*corners[...,2] + ax*ay*corners[...,3])
+        nearest = depth[yn[:,None],xn]
+        output[start:stop] = np.where(continuous,interpolated,nearest)
+    return output
 
 
 def calibrate_lenses(images, long_extrinsic, long_intrinsic):
@@ -282,9 +319,11 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     images = {name:load_rgb(by_name[name]) for name in names}
     if prediction.depth.shape[0] != 1 or prediction.extrinsics.shape[0] != 1:
         raise ValueError("Expected depth prediction on long.jpg only")
-    depth = np.asarray(prediction.depth[0],dtype=np.float32)
-    hw = depth.shape
-    long_k = np.asarray(prediction.intrinsics[0],dtype=np.float64)
+    model_depth = np.asarray(prediction.depth[0],dtype=np.float32)
+    model_hw = model_depth.shape
+    hw = images["long.jpg"].shape[:2]
+    depth = upsample_depth(model_depth,hw)
+    long_k = resize_intrinsics(prediction.intrinsics[0],model_hw,hw)
     long_e = np.asarray(prediction.extrinsics[0],dtype=np.float64)[:3,:4].copy()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
@@ -298,8 +337,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
             json.dump(dict(status="failed",stage="lens alignment",error=str(error),
                            diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
         raise
-    render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
-                          for name,k in zip(images,pixel_ks)])
+    render_ks = pixel_ks.copy()  # each still view renders at its own original image size
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
         depth,long_k,cameras,pixel_ks,images,return_stages=True)
     mid_points,mid_colors = stages["mid"]
@@ -308,7 +346,8 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     save_xyzrgb(baseline,baseline_rgb,output_dir/"long_only.ply")
     save_xyzrgb(mid_points,mid_colors,output_dir/"long_mid.ply")
     save_xyzrgb(points,colors,output_dir/"long_mid_close.ply")
-    np.save(output_dir/"long_depth.npy",depth)
+    np.save(output_dir/"long_depth.npy",model_depth)
+    np.save(output_dir/"long_depth_native.npy",depth)
     valid = np.isfinite(depth)&(depth > 0)
     low,high = np.percentile(depth[valid],[1,99])
     depth_vis = np.zeros(hw,np.uint8)
@@ -320,27 +359,38 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     coverage = {}
     for name,e,k in zip(images,cameras,render_ks):
         stem = Path(name).stem
-        original,_ = render_points(baseline,baseline_rgb,e,k,hw)
-        mid_render,_ = render_points(mid_points,mid_colors,e,k,hw)
-        fused,rendered_depth = render_points(points,colors,e,k,hw)
+        view_hw = images[name].shape[:2]
+        original,_ = render_points(baseline,baseline_rgb,e,k,view_hw)
+        mid_render,_ = render_points(mid_points,mid_colors,e,k,view_hw)
+        fused,rendered_depth = render_points(points,colors,e,k,view_hw)
         Image.fromarray(fused).save(preview/f"{stem}.png")
         Image.fromarray(original).save(preview/f"{stem}_long_only.png")
         Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
         Image.fromarray((np.isfinite(rendered_depth)*255).astype(np.uint8)).save(preview/f"{stem}_coverage.png")
         np.save(preview/f"{stem}_depth.npy",rendered_depth)
-        reference = Image.fromarray(images[name]).resize((hw[1],hw[0]),Image.Resampling.LANCZOS)
+        reference = Image.fromarray(images[name])
         panels = [reference,Image.fromarray(original),Image.fromarray(mid_render),Image.fromarray(fused)]
-        comparison = Image.new("RGB",(4*hw[1],hw[0]+24))
+        comparison = Image.new("RGB",(4*view_hw[1],view_hw[0]+24))
         draw = ImageDraw.Draw(comparison)
         for i,(label,panel) in enumerate(zip(["input","long only","long + mid","long + mid + close"],panels)):
-            comparison.paste(panel,(i*hw[1],24))
-            draw.text((i*hw[1]+4,5),label,fill="white")
+            comparison.paste(panel,(i*view_hw[1],24))
+            draw.text((i*view_hw[1]+4,5),label,fill="white")
         comparison.save(preview/f"{stem}_compare.png")
         coverage[stem] = float(np.isfinite(rendered_depth).mean())
-    save_zoom_video(points,colors,cameras,render_ks,hw,output_dir/"long_to_close.mp4",frame_count)
-    stats.update(status="ok",infer_gs=False,input_names=list(images),depth_hw=list(hw),alignment=alignment,
+    # Video requires a fixed canvas: use long's original resolution and scale
+    # the other cameras' pixel intrinsics to that canvas to preserve their FOV.
+    video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
+                         for name,k in zip(images,pixel_ks)])
+    if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
+        raise ValueError("Video requires at least two baseline frames and positive slowdown")
+    video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
+    save_zoom_video(points,colors,cameras,video_ks,hw,output_dir/"long_to_close.mp4",video_frames)
+    stats.update(status="ok",infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
+                 render_hw={name:list(image.shape[:2]) for name,image in images.items()},
+                 video_hw=list(hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
                  intrinsics_render=render_ks.tolist(),coverage=coverage,
+                 intrinsic_model=np.asarray(prediction.intrinsics[0]).tolist(),
                  depth_units="DA3 predicted depth and extrinsics, without Gaussian scale conversion")
     with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:
         json.dump(stats,file,indent=2)
