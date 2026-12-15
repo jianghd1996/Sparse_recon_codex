@@ -16,6 +16,17 @@ MAX_CLOSE_POINTS = 1_000_000
 MAX_RELATIVE_DEPTH_JUMP = 0.05
 POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
 VIDEO_SLOWDOWN = 2.0  # preserve FPS, increase sampled frames along the same camera path
+WORLD_RADIUS_SCALE = 1.25
+
+
+def fit_render_hw(image_hw):
+    """Fit landscape to 1920x1080, portrait to 1080x1920; do not upscale."""
+    h,w = map(int,image_hw)
+    if min(h,w) < 1:
+        raise ValueError("Image dimensions must be positive")
+    bound_h,bound_w = (1920,1080) if h > w else (1080,1920)
+    scale = min(1.,bound_h/h,bound_w/w)
+    return max(1,round(h*scale)),max(1,round(w*scale))
 
 
 def upsample_depth(depth, target_hw):
@@ -165,7 +176,9 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
     long_hw = images["long.jpg"].shape[:2]
     original_colors = _sample(images["long.jpg"],uv*[long_hw[1]/w,long_hw[0]/h])
     points,colors = baseline.copy(),original_colors.copy()
-    stages = {}
+    radii = (WORLD_RADIUS_SCALE*depth.ravel()[valid] /
+             np.sqrt(abs(long_k[0,0]*long_k[1,1]))).astype(np.float32)
+    stages = {"_world_radii":{"long":radii}}
     stats = dict(long_points=len(baseline),invalid_long_depth=int((~valid).sum()),
                  point_radius=POINT_RADIUS,lenses={})
     for lens,name in enumerate(names[1:],start=1):
@@ -185,6 +198,9 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         valid_lens,lens_z = sample_surface(depth,source)
         target_uv,source = target_uv[valid_lens],source[valid_lens]
         new_points = unproject(source,lens_z,long_k,cameras[0]).astype(np.float32)
+        _,target_z = project(new_points,cameras[lens],pixel_ks[lens])
+        new_radii = (WORLD_RADIUS_SCALE*step*target_z /
+                     np.sqrt(abs(pixel_ks[lens,0,0]*pixel_ks[lens,1,1]))).astype(np.float32)
         new_colors = _sample(images["long.jpg"],source*[long_hw[1]/w,long_hw[0]/h])
         # Border colors inherit the previous lenses, not raw long RGB; otherwise
         # close's feather boundary would reintroduce a long-colored seam over mid.
@@ -194,6 +210,7 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         new_colors = (1-weight)*new_colors + weight*_sample(image,target_uv)
         points = np.concatenate([points,new_points])
         colors = np.concatenate([colors,new_colors])
+        radii = np.concatenate([radii,new_radii])
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
                           rejected_samples=int((~valid_lens).sum()))
@@ -203,6 +220,7 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False):
         stats[f"rejected_{label}_samples"] = lens_stats["rejected_samples"]
         if return_stages:
             stages[label] = (points, np.rint(np.clip(colors,0,1)*255).astype(np.uint8))
+            stages["_world_radii"][label] = radii
     stats["total_points"] = len(points)
     rgb = np.rint(np.clip(colors,0,1)*255).astype(np.uint8)
     original_rgb = np.rint(np.clip(original_colors,0,1)*255).astype(np.uint8)
@@ -358,7 +376,9 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
             json.dump(dict(status="failed",stage="lens alignment",error=str(error),
                            diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
         raise
-    render_ks = pixel_ks.copy()  # each still view renders at its own original image size
+    render_hws = {name:fit_render_hw(image.shape[:2]) for name,image in images.items()}
+    render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],render_hws[name])
+                          for name,k in zip(images,pixel_ks)])
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
         depth,long_k,cameras,pixel_ks,images,return_stages=True)
     mid_points,mid_colors = stages["mid"]
@@ -367,6 +387,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     save_xyzrgb(baseline,baseline_rgb,output_dir/"long_only.ply")
     save_xyzrgb(mid_points,mid_colors,output_dir/"long_mid.ply")
     save_xyzrgb(points,colors,output_dir/"long_mid_close.ply")
+    np.save(output_dir/"point_world_radii.npy",stages["_world_radii"]["close"])
     np.save(output_dir/"long_depth.npy",model_depth)
     np.save(output_dir/"long_depth_native.npy",depth)
     valid = np.isfinite(depth)&(depth > 0)
@@ -377,18 +398,20 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     Image.fromarray(depth_vis).save(output_dir/"long_depth.png")
     preview = output_dir/"preview"
     preview.mkdir(exist_ok=True)
-    from .pointcloud_gpu import TorchPointRenderer
+    from .pointcloud_gpu import TorchPointRenderer, MIN_PIXEL_RADIUS, MAX_PIXEL_RADIUS
     coverage = {}
     renderers = []
     try:
-        for xyz,rgb in [(baseline,baseline_rgb),(mid_points,mid_colors),(points,colors)]:
-            renderers.append(TorchPointRenderer(xyz,rgb,device=render_device))
+        for label,xyz,rgb in [("long",baseline,baseline_rgb),("mid",mid_points,mid_colors),
+                              ("close",points,colors)]:
+            renderers.append(TorchPointRenderer(xyz,rgb,device=render_device,
+                                                world_radii=stages["_world_radii"][label]))
         actual_render_device = str(renderers[-1].device)
         print(f"[Point-cloud render] device={actual_render_device}; resident scenes="
               f"{[renderer.count for renderer in renderers]}",flush=True)
         for name,e,k in zip(images,cameras,render_ks):
             stem = Path(name).stem
-            view_hw = images[name].shape[:2]
+            view_hw = render_hws[name]
             original,_ = renderers[0].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
             mid_render,_ = renderers[1].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
             fused,rendered_depth = renderers[2].render(e,k,view_hw,radius=POINT_RADIUS)
@@ -397,7 +420,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
             Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
             Image.fromarray((np.isfinite(rendered_depth)*255).astype(np.uint8)).save(preview/f"{stem}_coverage.png")
             np.save(preview/f"{stem}_depth.npy",rendered_depth)
-            reference = Image.fromarray(images[name])
+            reference = Image.fromarray(images[name]).resize((view_hw[1],view_hw[0]),Image.Resampling.LANCZOS)
             panels = [reference,Image.fromarray(original),Image.fromarray(mid_render),Image.fromarray(fused)]
             comparison = Image.new("RGB",(4*view_hw[1],view_hw[0]+24))
             draw = ImageDraw.Draw(comparison)
@@ -408,19 +431,22 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
             coverage[stem] = float(np.isfinite(rendered_depth).mean())
         # Video requires a fixed canvas: use long's original resolution and scale
         # the other cameras' pixel intrinsics to that canvas to preserve their FOV.
-        video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
+        video_hw = fit_render_hw(hw)
+        video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],video_hw)
                              for name,k in zip(images,pixel_ks)])
         if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
             raise ValueError("Video requires at least two baseline frames and positive slowdown")
         video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
-        save_zoom_video(points,colors,cameras,video_ks,hw,output_dir/"long_to_close.mp4",video_frames,
+        save_zoom_video(points,colors,cameras,video_ks,video_hw,output_dir/"long_to_close.mp4",video_frames,
                         renderer=renderers[2])
     finally:
         for renderer in renderers:
             renderer.close()
     stats.update(status="ok",render_backend="torch_scatter",render_device=actual_render_device,infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
-                 render_hw={name:list(image.shape[:2]) for name,image in images.items()},
-                 video_hw=list(hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
+                 point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,
+                 point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
+                 render_hw={name:list(render_hws[name]) for name in images},
+                 video_hw=list(video_hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),
                  intrinsics_render=render_ks.tolist(),coverage=coverage,
                  intrinsic_model=np.asarray(prediction.intrinsics[0]).tolist(),

@@ -15,6 +15,52 @@ gpu = importlib.import_module("depth_anything_3.utils.pointcloud_gpu")
 
 
 class PointGPURegressionTest(unittest.TestCase):
+    def test_world_sized_points_grow_with_focal_length_and_camera_approach(self):
+        points = np.array([[0,0,10]],np.float32)
+        colors = np.array([[255,0,0]],np.uint8)
+        k = np.array([[50,0,16],[0,50,16],[0,0,1]],np.float32)
+        e = np.eye(4,dtype=np.float32)[:3]
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            renderer = gpu.TorchPointRenderer(points,colors,device=device,
+                                               world_radii=np.array([.4],np.float32))
+            try:
+                _,far = renderer.render(e,k,(33,33))
+                near_camera = e.copy()
+                near_camera[2,3] = -5
+                _,near = renderer.render(near_camera,k,(33,33))
+                zoom_k = k.copy()
+                zoom_k[:2,:2] *= 2
+                _,zoom = renderer.render(e,zoom_k,(33,33))
+                self.assertGreater(np.isfinite(near).sum(),np.isfinite(far).sum())
+                np.testing.assert_array_equal(np.isfinite(near),np.isfinite(zoom))
+            finally:
+                renderer.close()
+
+    def test_adaptive_points_keep_nearest_depth_and_cap_radius(self):
+        points = np.array([[0,0,10],[0,0,5]],np.float32)
+        colors = np.array([[255,0,0],[0,255,0]],np.uint8)
+        k = np.array([[50,0,16],[0,50,16],[0,0,1]],np.float32)
+        e = np.eye(4,dtype=np.float32)[:3]
+        renderer = gpu.TorchPointRenderer(points,colors,device="cpu",chunk_size=1,
+                                           world_radii=np.array([.8,.2],np.float32))
+        try:
+            image,depth = renderer.render(e,k,(33,33))
+            np.testing.assert_array_equal(image[16,16],[0,255,0])
+            np.testing.assert_array_equal(image[16,19],[255,0,0])
+            self.assertEqual(depth[16,16],5)
+        finally:
+            renderer.close()
+        renderer = gpu.TorchPointRenderer(points[:1],colors[:1],device="cpu",
+                                           world_radii=np.array([100.],np.float32))
+        try:
+            _,depth = renderer.render(e,k,(33,33))
+            y,x = np.indices((33,33))
+            np.testing.assert_array_equal(np.isfinite(depth),
+                                           (x-16)**2+(y-16)**2 <= gpu.MAX_PIXEL_RADIUS**2)
+        finally:
+            renderer.close()
+
     def compare(self,device):
         rng = np.random.default_rng(43)
         z = rng.uniform(1,10,1500).astype(np.float32)

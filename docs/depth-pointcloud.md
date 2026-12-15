@@ -33,8 +33,8 @@ and the existing input preprocessing settings remain in effect.
 5. Save plain binary XYZRGB PLY and render with a PyTorch CUDA Z-buffer. Each output
    pixel shows the nearest point; exact-depth ties favor later samples (close over mid over long).
    There are no opacity, scale, rotation, SH, Gaussian density or alpha layers.
-6. Render three views at their respective original image resolutions. Render a
-   long-to-close video at long's original resolution and 24 FPS, streaming frames
+6. Render three views within a 1080p bounding box, preserving aspect ratio. Render a
+   long-to-close video at long's aspect ratio, fitted to 1080p and 24 FPS, streaming frames
    directly to MP4. `VIDEO_SLOWDOWN=2.0` increases path samples: `view_num=81`
    gives 161 output frames (about 6.7 seconds rather than 3.4 seconds).
 
@@ -73,8 +73,9 @@ viewer rather than treating these as Gaussian PLY files.
 
 Tune `MAX_MID_POINTS`, `MAX_CLOSE_POINTS`, `MAX_RELATIVE_DEPTH_JUMP`, `POINT_RADIUS` and `VIDEO_SLOWDOWN` in
 `DA3/src/depth_anything_3/utils/depth_pointcloud.py`.
-Default point radius 1 covers a 3x3-pixel render footprint; radius 0 gives exact
-single-pixel points. Point size affects displayed coverage, not exported XYZRGB.
+The NumPy reference renderer retains a fixed pixel radius for tests. Production
+CUDA rendering uses projected world-space radii (see below). Point size affects
+displayed coverage, not exported XYZRGB positions or colors.
 This version preserves raw photo colors with boundary feathering; it does not
 perform exposure matching or recover geometry absent from long depth.
 
@@ -114,9 +115,10 @@ the failure JSON includes all failed pairs and each crop / fit diagnostic.
 ## Native-resolution output and slower playback
 
 Every input remains at its own resolution before matching; there is no resize to
-whichever camera has the smallest image. Still PNGs and comparisons use that
-camera's native pixel size and native intrinsics. The video uses a fixed canvas
-at long's native size; the other lens intrinsics are scaled to that canvas to
+whichever camera has the smallest image. Still PNGs and comparisons fit landscape images to 1920x1080 and portrait
+images to 1080x1920 without distorting aspect ratio or enlarging small inputs.
+Intrinsics are scaled consistently to the render size. The video uses a fixed canvas
+at long's aspect ratio fitted to the 1080p box; the other lens intrinsics are scaled to that canvas to
 retain their field of view (different aspect ratios map to the fixed canvas).
 Odd video dimensions are padded by one pixel if required by the codec.
 
@@ -143,8 +145,8 @@ uploads or CPU point projection / Z-buffer operations.
 Rendering uses PyTorch `scatter_reduce_`: minimum camera-space Z, then maximum
 point index among exact-depth ties. The latter preserves close-over-mid-over-long
 priority. Projection is chunked, valid projections are reused by both passes,
-and image-sized depth / winner buffers are cached. A 3x3 footprint at radius 1,
-native output sizes and the slower 161-frame / 24-FPS video stay unchanged.
+and image-sized depth / winner buffers are cached. The current production renderer uses adaptive circular footprints, a 1080p
+output bound, and the slower 161-frame / 24-FPS video.
 No gsplat, Gaussian fields or custom CUDA extension compilation is required.
 
 Only finished RGB frames are copied back for OpenCV encoding. Preview depth is
@@ -164,3 +166,31 @@ same numerical test runs on CUDA when available:
 ```bash
 python -m unittest discover -s tests -p test_pointcloud_gpu.py -v
 ```
+
+
+## Perspective-scaled point sizes
+
+Each sampled point now has a physical support radius derived from its source
+pixel spacing and reference camera depth. Long-grid points use their native
+long pixel spacing; mid/close points use the actual source sampling stride.
+`WORLD_RADIUS_SCALE=1.25` controls the support size. The CUDA renderer projects it:
+
+`screen_radius = sqrt(fx * fy) * world_radius / camera_Z`
+
+Moving toward a point or increasing focal length makes its footprint larger.
+Current limits are `MIN_PIXEL_RADIUS=1.5`, `MAX_PIXEL_RADIUS=8.0` to avoid tiny
+isolated dots and unbounded foreground expansion. Radii remain floating-point;
+integer radius bins only bound the circular rasterization work. Coverage is
+computed using the true subpixel center and continuous radius. The nearest-Z
+buffer and higher-detail tie priority remain in effect.
+
+GPU points / colors / world radii remain resident. Only valid projected points
+are grouped by radius; larger raster loops apply only to groups needing them.
+`point_world_radii.npy` stores the final per-point radii beside the ordinary
+XYZRGB PLY. The PLY itself does not gain Gaussian fields or opacity.
+`pointcloud_stats.json` records `point_size_mode`, `world_radius_scale`,
+`point_radius_px_bounds` and actual `render_hw` / `video_hw`.
+
+Image-space reprojection with alpha blending is a separate proposed preview;
+it is not enabled in this version. This version completes the perspective-scaled
+point-cloud renderer first.

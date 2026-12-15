@@ -19,6 +19,12 @@ pc = importlib.import_module("depth_anything_3.utils.depth_pointcloud")
 
 
 class DepthPointCloudTest(unittest.TestCase):
+    def test_render_size_fits_1080p_without_aspect_distortion(self):
+        for source,expected in [((2160,3840),(1080,1920)),((3840,2160),(1920,1080)),
+                                ((3000,4000),(1080,1440)),((2160,2160),(1080,1080)),
+                                ((480,640),(480,640))]:
+            self.assertEqual(pc.fit_render_hw(source),expected)
+            self.assertAlmostEqual(source[1]/source[0],expected[1]/expected[0],places=5)
     def test_native_depth_upsampling_keeps_edges_holes_and_intrinsic_geometry(self):
         y,x = np.indices((4,5))
         depth = (4+x*.01+y*.01).astype(np.float32)
@@ -132,6 +138,11 @@ class DepthPointCloudTest(unittest.TestCase):
         scene = self.scene(three_lenses=True)
         baseline,original,points,colors,stats,stages = pc.build_cloud(*scene,return_stages=True)
         mid_points,mid_colors = stages["mid"]
+        radii = stages["_world_radii"]
+        self.assertEqual(len(radii["long"]),len(baseline))
+        self.assertEqual(len(radii["mid"]),len(mid_points))
+        self.assertEqual(len(radii["close"]),len(points))
+        self.assertTrue((radii["close"] > 0).all())
         self.assertGreater(stats["mid_points"],0)
         self.assertGreater(stats["close_points"],0)
         self.assertEqual(stats["total_points"],len(baseline)+stats["mid_points"]+stats["close_points"])
