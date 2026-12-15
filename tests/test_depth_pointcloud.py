@@ -1,0 +1,143 @@
+import ast
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType,SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from PIL import Image
+from scipy.spatial.transform import Rotation
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"DA3/src"))
+pc = importlib.import_module("depth_anything_3.utils.depth_pointcloud")
+
+
+class DepthPointCloudTest(unittest.TestCase):
+    def scene(self,depth=None):
+        depth = np.full((8,10),4.) if depth is None else depth
+        k = np.array([[8.,0,4.5],[0,8.,3.5],[0,0,1.]])
+        ks = np.tile(k,(2,1,1))
+        ks[:,:2,:] *= 8
+        ks[1,:2,:2] *= 2
+        images = {"long.jpg":np.full((64,80,3),[255,0,0],np.uint8),
+                  "mid.jpg":np.full((64,80,3),[0,0,255],np.uint8)}
+        cameras = np.tile(np.eye(4)[:3],(2,1,1))
+        return depth,k,cameras,ks,images
+
+    def test_backprojection_reprojection_uses_z_not_ray_distance(self):
+        k = np.array([[2.,0,1],[0,4.,2],[0,0,1.]])
+        uv = np.array([[1.,2],[7,6],[-3,4]])
+        z = np.array([2.,5.,7.])
+        rotation = Rotation.from_rotvec([.1,-.2,.05]).as_matrix()
+        e = np.column_stack([rotation,np.array([1.,2.,3.])])
+        points = pc.unproject(uv,z,k,e)
+        projected,depth = pc.project(points,e,k)
+        np.testing.assert_allclose(projected,uv,atol=1e-10)
+        np.testing.assert_allclose(depth,z,atol=1e-10)
+        camera = points @ rotation.T + e[:,3]
+        self.assertGreater(np.linalg.norm(camera[1]),z[1])
+
+    def test_plain_pixel_colors_and_mid_surface_points(self):
+        baseline,original,fused,colors,stats = pc.build_cloud(*self.scene())
+        self.assertEqual(len(baseline),80)
+        self.assertGreater(len(fused),80)
+        self.assertEqual(len(fused),stats["total_points"])
+        np.testing.assert_allclose(fused[:,2],4)
+        np.testing.assert_array_equal(original,np.tile([255,0,0],(80,1)))
+        self.assertTrue((colors == [0,0,255]).all(1).any())
+        self.assertTrue((colors == [255,0,0]).all(1).any())
+
+    def test_invalid_depth_is_excluded_and_discontinuities_not_interpolated(self):
+        depth,k,cameras,ks,images = self.scene()
+        depth[:,:5] = 2
+        depth[0,0] = np.nan
+        depth[0,1] = 0
+        baseline,_,fused,_,stats = pc.build_cloud(depth,k,cameras,ks,images)
+        self.assertEqual(len(baseline),78)
+        self.assertEqual(stats["invalid_long_depth"],2)
+        new_z = fused[len(baseline):,2]
+        self.assertTrue((np.isclose(new_z,2) | np.isclose(new_z,4)).all())
+        self.assertGreater(stats["rejected_mid_samples"],0)
+
+    def test_binary_ply_is_xyzrgb_without_gaussian_fields(self):
+        points = np.array([[1.,2.,3.],[-1.,4.,5.]],np.float32)
+        colors = np.array([[1,2,3],[254,128,0]],np.uint8)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"cloud.ply"
+            pc.save_xyzrgb(points,colors,path)
+            header,payload = path.read_bytes().split(b"end_header\n",1)
+        self.assertNotIn(b"opacity",header)
+        self.assertNotIn(b"f_dc",header)
+        dtype = [(n,"<f4") for n in ("x","y","z")] + [(n,"u1") for n in ("red","green","blue")]
+        vertices = np.frombuffer(payload,dtype=dtype)
+        self.assertEqual(len(vertices),2)
+        for i,n in enumerate(("x","y","z")):
+            np.testing.assert_array_equal(vertices[n],points[:,i])
+        for i,n in enumerate(("red","green","blue")):
+            np.testing.assert_array_equal(vertices[n],colors[:,i])
+
+    def test_z_buffer_nearest_wins_then_mid_wins_exact_depth_ties(self):
+        points = np.array([[0,0,5.],[0,0,2.],[0,0,-1.],[0,0,2.]])
+        colors = np.array([[255,0,0],[0,255,0],[255,255,255],[0,0,255]],np.uint8)
+        e = np.eye(4)[:3]
+        k = np.array([[2.,0,2],[0,2.,2],[0,0,1.]])
+        image,depth = pc.render_points(points,colors,e,k,(5,5),radius=0)
+        np.testing.assert_array_equal(image[2,2],[0,0,255])
+        self.assertEqual(depth[2,2],2)
+        self.assertEqual(np.isfinite(depth).sum(),1)
+        image,depth = pc.render_points(points,colors,e,k,(5,5),radius=1)
+        self.assertEqual(np.isfinite(depth).sum(),9)
+        self.assertTrue(np.isinf(depth[0,0]))
+
+    def test_full_depth_only_outputs_and_real_video_roundtrip(self):
+        depth,k,cameras,ks,images = self.scene()
+        # Depth and translation already share metric scale. A bogus Gaussian scale
+        # conversion would place points at a different world-space origin.
+        e = np.eye(4)[:3]
+        e[:,3] = [0,0,-3]
+        prediction = SimpleNamespace(depth=depth[None],intrinsics=k[None],extrinsics=e[None],
+                                     is_metric=True,scale_factor=7.)
+        # No gaussians attribute exists: the complete pipeline must work without it.
+        def match(base,target,base_k):
+            mid_k = base_k.copy()
+            mid_k[:2,:2] *= 2
+            return mid_k,np.eye(3),dict(inliers=80,matches=90,median_error_px=.1)
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+            for name,image in images.items():
+                path = Path(temp)/name
+                Image.fromarray(image).save(path)
+                paths.append(str(path))
+            with patch.object(pc,"match_lens",side_effect=match):
+                stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5)
+            out = Path(temp)/"output"
+            for name in ["long_only.ply","long_mid.ply","long_depth.npy","long_depth.png",
+                         "long_to_mid.mp4","long_to_mid.json","pointcloud_stats.json"]:
+                self.assertTrue((out/name).is_file(),name)
+            for name in ["long","mid"]:
+                self.assertTrue((out/"preview"/f"{name}_compare.png").is_file())
+            self.assertFalse(stats["infer_gs"])
+            self.assertEqual(stats["input_names"],["long.jpg","mid.jpg"])
+            self.assertEqual(stats["extrinsics"][0][2][3],-3)
+            capture = cv2.VideoCapture(str(out/"long_to_mid.mp4"))
+            count = 0
+            try:
+                while capture.read()[0]:
+                    count += 1
+            finally:
+                capture.release()
+            self.assertEqual(count,5)
+            np.testing.assert_allclose(np.load(out/"long_depth.npy"),depth)
+            camera_path = json.loads((out/"long_to_mid.json").read_text())
+            np.testing.assert_allclose(camera_path["intrinsics"][0],k)
+            np.testing.assert_allclose(np.array(camera_path["intrinsics"][-1])[:2,:2],k[:2,:2]*2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -59,6 +59,9 @@ class SparseRecon:
 
         self.args = DictToObject(json_args)
         self.debug = getattr(self.args, "debug", False)
+        if self.args.run_gen_video or self.args.run_livephoto or self.args.run_3dgs_iter:
+            raise ValueError("Depth-point-cloud experiment: set run_gen_video, run_livephoto "
+                             "and run_3dgs_iter to false")
 
         self.build_model()
     
@@ -409,7 +412,7 @@ class SparseRecon:
             logger.error(f"not enough images")
             return -1
 
-        self.gs_render_path = os.path.join(work_dir, "3dgs_render")
+        self.gs_render_path = os.path.join(work_dir, "depth_pointcloud")
         # self.gs_render_vid_path =  os.path.join(self.gs_render_path, "gs_render.mp4")
         # Keep original-only reconstruction separate from cached generated frames.
         self.gen_vid_path = os.path.join(work_dir, "gen_video" if self.args.run_gen_video else "geometry_recon_long_mid")

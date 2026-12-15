@@ -32,6 +32,7 @@ import time
 '''
 
 if __name__ == "__main__":
+    # Depth-only XYZRGB experiment: keep video / LivePhoto / 3DGS optimization disabled.
     json_str="""{
                 "debug":false,
                 "use_input_icc_drop":true,

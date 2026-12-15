@@ -1,3 +1,7 @@
+> Current entry point uses the new **depth-only XYZRGB point-cloud** experiment.
+> See [depth-pointcloud.md](depth-pointcloud.md). The Gaussian description below
+> is retained as historical reference and is not the current inference path.
+
 # Single-long geometry and lens texture fusion
 
 ## Current temporary mode: long + mid only

@@ -364,107 +364,33 @@ class run_DA3(object):
         self.device = device
     
     def infer(self, args):
-
-        colmap_path = args.colmap_path
-        img_path =  args.data_path
-        gs_render_path = args.gs_render_path
-        extra_view = args.extra_view
-
-        images = sorted(str(f) for f in Path(img_path).iterdir() if f.suffix.lower() in {".png", ".jpg", ".jpeg"})
+        """Depth-only long/mid experiment: no Gaussian head or gsplat rendering."""
         from depth_anything_3.utils.long_geometry import select_lens_images
-        images = select_lens_images(images)
+        from depth_anything_3.utils.depth_pointcloud import run_depth_pointcloud
 
-        start_time = time.time()
-        self.model.to(device=self.device)
-        end_time = time.time()
-        logger.info(f"load DA3 to gpu. Time: {end_time - start_time} seconds")
-
-        start_time = time.time()
-        from depth_anything_3.utils.long_geometry import prepare_long_geometry, save_fused_gaussians
-
-        # No multi-view inference / triangulation: mid supplies texture only in this temporary test.
-        long_image = next(path for path in images if Path(path).name == "long.jpg")
-        prediction = self.model.inference(
-            [long_image], export_dir=None, infer_gs=True, export_format="gs_video",
-            use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
-        # Local DA3 revisions return either Prediction or (Prediction, render_result).
-        if isinstance(prediction, tuple):
-            prediction = prediction[0]
-        # Rendering only needs the prediction; release the DA3 model's GPU memory.
-        self.model.to("cpu")
-        torch.cuda.empty_cache()
-        # Fusion replaces harmonics with a cloned tensor; retain the original for comparison.
-        before_fusion = copy.copy(prediction.gaussians)
-        cameras, intrinsics, diagnostics = prepare_long_geometry(prediction, images, gs_render_path)
-        from depth_anything_3.utils.lens_densify import densify_lens_gaussians
-        fused_gaussians, densify_stats = densify_lens_gaussians(
-            prediction, cameras, intrinsics, images, gs_render_path)
-        logger.info(f"Local surface densification: {densify_stats}")
-        fused_ply = save_fused_gaussians(
-            fused_gaussians, Path(gs_render_path) / "da3_fused.ply")
-        logger.info(f"Saved unoptimized DA3 + projected colors: {fused_ply}")
-        from depth_anything_3.utils.fused_preview import render_fused_previews, render_long_to_close_video
-        preview_dir = Path(gs_render_path) / "fused_preview_long_mid"
-        preview_stats = render_fused_previews(
-            before_fusion, fused_gaussians, cameras, intrinsics, images,
-            prediction.depth.shape[-2:],
-            prediction.scale_factor if prediction.is_metric else None, preview_dir,
+        images = select_lens_images(
+            str(path) for path in Path(args.data_path).iterdir()
+            if path.suffix.lower() in {".jpg", ".jpeg", ".png"}
         )
-        logger.info(f"Saved long/mid still previews: {preview_dir}; "
-                    f"points={preview_stats['gaussian_count_after']}, views={preview_stats['views']}")
-        zoom_video = render_long_to_close_video(
-            fused_gaussians, cameras, intrinsics, images, prediction.depth.shape[-2:],
-            prediction.scale_factor if prediction.is_metric else None,
-            Path(gs_render_path)/"fused_long_to_mid.mp4", frame_count=args.view_num,
-            end_name="mid.jpg")
-        logger.info(f"Saved pure Gaussian long-to-mid video: {zoom_video}")
-        del before_fusion
-        for name in ("mid.jpg",):
-            stats = diagnostics[name]
-            logger.info(f"[long geometry] {name}: matches={stats['matches']}, "
-                        f"inliers={stats['inliers']}, median_error={stats['median_error_px']:.3f}px")
-        logger.info(f"[long geometry] points={diagnostics['geometry_points']}, "
-                    f"texture coverage={diagnostics['colored_points']}")
-        render_result = None
-        if getattr(args, "render_trajectory", False):
-            from depth_anything_3.utils.export.gs import export_to_gs_video
-
-            world_cameras = cameras.copy()
-            if prediction.is_metric and prediction.scale_factor is not None:
-                world_cameras[:, :3, 3] /= prediction.scale_factor
-            means = prediction.gaussians.means
-            render_prediction = copy.copy(prediction)
-            render_prediction.gaussians = fused_gaussians
-            render_result = export_to_gs_video(
-                render_prediction, gs_render_path, crop_ratio=args.crop_ratio,
-                view_num=args.view_num, extra_view=extra_view,
-                extrinsics=torch.as_tensor(world_cameras, device=means.device, dtype=means.dtype).unsqueeze(0),
-                intrinsics=torch.as_tensor(intrinsics, device=means.device, dtype=means.dtype).unsqueeze(0),
-            )
-        end_time = time.time()
-        logger.info(f"Geometry and texture fusion DONE. Time: {end_time - start_time} seconds")
-
-        start_time = time.time()
-        save_sparserecon(prediction, render_result, images, colmap_path, args.view_num, args.crop_ratio,
-                         export_size=getattr(args, "export_size", None),
-                         input_cameras=(cameras, intrinsics))
-        end_time = time.time()
-        logger.info(f"Saving colmap info DONE. Time: {end_time - start_time} seconds")
-
-        start_time = time.time()
-        self.model.to('cpu')
-        end_time = time.time()
-        logger.info(f"offload DA3 to cpu. Time: {end_time - start_time} seconds")
-
-        prediction = None
-        render_infos = None
-        
-        start_time = time.time()
-        gc.collect()
-        torch.cuda.empty_cache()
-        report_cuda("F: after model infer", self.device)
-        end_time = time.time()
-        logger.info(f"Clear cache DONE. Time: {end_time - start_time} seconds")
-
-        return render_result
-
+        long_image = next(path for path in images if Path(path).name == "long.jpg")
+        start = time.perf_counter()
+        self.model.to(device=self.device)
+        try:
+            prediction = self.model.inference(
+                [long_image], infer_gs=False, export_dir=None, export_format="mini_npz",
+                use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
+            if isinstance(prediction, tuple):
+                prediction = prediction[0]
+        finally:
+            self.model.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+        logger.info(f"DA3 depth-only inference: {time.perf_counter()-start:.2f}s")
+        start = time.perf_counter()
+        stats = run_depth_pointcloud(prediction, images, args.gs_render_path,
+                                     frame_count=args.view_num)
+        logger.info(f"Depth point-cloud export/render: {time.perf_counter()-start:.2f}s; "
+                    f"long={stats['long_points']}, mid={stats['mid_points']}, "
+                    f"total={stats['total_points']}, coverage={stats['coverage']}")
+        logger.info(f"Saved XYZRGB PLY, still previews and zoom video: {args.gs_render_path}")
+        return None

@@ -253,90 +253,41 @@ class LongGeometryTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"previous valid file")
             self.assertFalse(path.with_suffix(".ply.tmp").exists())
 
-    def test_wrapper_only_long_forward_and_three_camera_export(self):
-        # Execute actual infer body with model/export spies, without importing DA3 / CUDA.
+    def test_wrapper_runs_depth_only_without_gaussian_prediction(self):
         tree = ast.parse((ROOT / "DA3/run_da3_full_crop_dev.py").read_text())
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "run_DA3")
-        infer = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "infer")
-        prediction = self.make_prediction()
+        cls = next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=="run_DA3")
+        infer = next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="infer")
         calls = {}
+        prediction = SimpleNamespace(depth=np.ones((1,8,10)))  # intentionally no Gaussians
         def forward(images, **kwargs):
-            calls["forward"] = (images, kwargs)
-            return prediction, None  # local API tuple return
-        def prepare(pred, images, export):
-            calls["prepare"] = images
-            extr = np.tile(self.e, (len(images),1,1))
-            extr[:,:,3] = [0,0,-2]
-            return extr, np.tile(self.k, (len(images),1,1)), {
-                "mid.jpg":dict(matches=40, inliers=35, median_error_px=.2),
-                "close.jpg":dict(matches=30, inliers=28, median_error_px=.3),
-                "geometry_points":80, "colored_points":{}}
-        def export(pred, directory, **kwargs):
-            calls["export"] = kwargs
-            return "render-result"
-        def save(*args, **kwargs):
-            calls["save"] = kwargs
-            calls["save_render_result"] = args[1]
-        scope = dict(Path=Path, copy=copy, time=SimpleNamespace(time=lambda:0), logger=SimpleNamespace(info=lambda *_:None),
-                     save_sparserecon=save, gc=SimpleNamespace(collect=lambda:None),
-                     report_cuda=lambda *_:None,
-                     torch=SimpleNamespace(as_tensor=ArrayTensor, cuda=SimpleNamespace(empty_cache=lambda:None)))
-        exec(compile(ast.Module(body=[infer], type_ignores=[]), "<infer>", "exec"), scope)
-        modules = {}
-        for name in ["depth_anything_3", "depth_anything_3.utils",
-                     "depth_anything_3.utils.export", "depth_anything_3.utils.export.gs",
-                     "depth_anything_3.utils.named_lens_trajectories",
-                     "depth_anything_3.utils.fused_preview",
-                     "depth_anything_3.utils.lens_densify",
-                     "depth_anything_3.utils.long_geometry"]:
-            modules[name] = ModuleType(name)
-        modules["depth_anything_3.utils.named_lens_trajectories"].validate_lens_names = lambda x:None
-        modules["depth_anything_3.utils.long_geometry"].prepare_long_geometry = prepare
+            calls["forward"] = images,kwargs
+            return prediction,None
+        def pointcloud(pred,images,directory,frame_count):
+            calls["pointcloud"] = pred,images,directory,frame_count
+            return dict(total_points=80,long_points=80,mid_points=0,coverage={})
+        modules = {name:ModuleType(name) for name in [
+            "depth_anything_3", "depth_anything_3.utils",
+            "depth_anything_3.utils.long_geometry", "depth_anything_3.utils.depth_pointcloud"]}
         modules["depth_anything_3.utils.long_geometry"].select_lens_images = lg.select_lens_images
-        def save_fused(gs, path):
-            calls["fused_ply"] = (gs, path)
-            return str(path)
-        modules["depth_anything_3.utils.long_geometry"].save_fused_gaussians = save_fused
-        def preview(before, after, cameras, intrinsics, paths, hw, scale, directory):
-            calls["preview"] = (before, after, cameras, intrinsics, paths, hw, scale, directory)
-            return dict(gaussian_count_after=80, views={})
-        modules["depth_anything_3.utils.fused_preview"].render_fused_previews = preview
-        modules["depth_anything_3.utils.fused_preview"].render_long_to_close_video = lambda *a, **k:"zoom.mp4"
-        modules["depth_anything_3.utils.lens_densify"].densify_lens_gaussians = (
-            lambda pred, *a: (pred.gaussians, {"base_points":80,"output_points":80}))
-        modules["depth_anything_3.utils.export.gs"].export_to_gs_video = export
-        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, modules):
-            for name in ["long.jpg", "mid.jpg", "close.jpg"]:
+        modules["depth_anything_3.utils.depth_pointcloud"].run_depth_pointcloud = pointcloud
+        scope = dict(Path=Path,time=SimpleNamespace(perf_counter=lambda:0),
+                     logger=SimpleNamespace(info=lambda *_:None),gc=SimpleNamespace(collect=lambda:None),
+                     torch=SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda:None)))
+        exec(compile(ast.Module(body=[infer],type_ignores=[]),"<infer>","exec"),scope)
+        with tempfile.TemporaryDirectory() as temp,patch.dict(sys.modules,modules):
+            for name in ["long.jpg","mid.jpg","close.jpg"]:
                 (Path(temp)/name).touch()
-            model = SimpleNamespace(to=lambda **_:None, inference=forward)
-            # offload uses positional 'cpu'; allow both.
-            model.to = lambda *_, **__:None
-            args = SimpleNamespace(colmap_path=temp, data_path=temp, gs_render_path=temp,
-                                   extra_view=True, crop_ratio=.8, view_num=81, export_size=(100,80),
-                                   render_trajectory=True)
-            result = scope["infer"](SimpleNamespace(model=model, device="cpu"), args)
-            video_calls = calls.copy()
-            calls.clear()
-            args.render_trajectory = False
-            geometry_result = scope["infer"](SimpleNamespace(model=model, device="cpu"), args)
-            self.assertIsNone(geometry_result)
-            self.assertNotIn("export", calls)  # no planner / rasterizer / trajectory rendering
-            self.assertEqual(calls["fused_ply"][1].name, "da3_fused.ply")
-            self.assertIs(calls["fused_ply"][0], prediction.gaussians)
-            self.assertEqual(calls["preview"][-1].name, "fused_preview_long_mid")
-            self.assertEqual([Path(p).name for p in calls["prepare"]],["long.jpg","mid.jpg"])
-            self.assertIsNot(calls["preview"][0], calls["preview"][1])
-            self.assertIsNone(calls["save_render_result"])
-            self.assertEqual(calls["save"]["input_cameras"][0].shape, (2,3,4))
-            calls = video_calls
-        self.assertEqual(result, "render-result")
-        self.assertEqual([Path(p).name for p in calls["forward"][0]], ["long.jpg"])
+            model = SimpleNamespace(to=lambda *_,**__:None,inference=forward)
+            args = SimpleNamespace(data_path=temp,gs_render_path=temp,view_num=5)
+            result = scope["infer"](SimpleNamespace(model=model,device="cpu"),args)
+        self.assertIsNone(result)
+        self.assertEqual([Path(path).name for path in calls["forward"][0]],["long.jpg"])
+        self.assertFalse(calls["forward"][1]["infer_gs"])
         self.assertIsNone(calls["forward"][1]["export_dir"])
-        self.assertTrue(calls["forward"][1]["infer_gs"])
-        self.assertEqual(calls["export"]["extrinsics"].shape, (1,2,3,4))
-        np.testing.assert_allclose(calls["export"]["extrinsics"][0,:,2,3], -1)
-        self.assertEqual(calls["save"]["input_cameras"][0].shape, (2,3,4))
-        np.testing.assert_allclose(calls["save"]["input_cameras"][0][:,2,3], -2)
+        self.assertEqual(calls["forward"][1]["export_format"],"mini_npz")
+        self.assertIs(calls["pointcloud"][0],prediction)
+        self.assertEqual([Path(path).name for path in calls["pointcloud"][1]],["long.jpg","mid.jpg"])
+        self.assertEqual(calls["pointcloud"][-1],5)
 
     def test_colmap_single_geometry_three_inputs_and_405_planned_cameras(self):
         tree = ast.parse((ROOT / "DA3/run_da3_full_crop_dev.py").read_text())
