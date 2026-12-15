@@ -8,12 +8,61 @@ from PIL import Image, ImageDraw
 from scipy.spatial.transform import Rotation, Slerp
 
 from .long_geometry import (load_rgb, resize_intrinsics, project, match_lens,
-                           select_lens_images, _sample, FEATHER_FRACTION)
+                           select_lens_images, _sample, FEATHER_FRACTION, LensAlignmentError)
 
 MAX_MID_POINTS = 1_000_000
 MAX_CLOSE_POINTS = 1_000_000
 MAX_RELATIVE_DEPTH_JUMP = 0.05
 POINT_RADIUS = 1  # render only: radius 1 covers a 3x3 pixel footprint
+
+
+def calibrate_lenses(images, long_extrinsic, long_intrinsic):
+    """Connect lenses through verified pairs, composing rotations around one center."""
+    names = list(images)
+    cameras = {"long.jpg":long_extrinsic}
+    intrinsics = {"long.jpg":long_intrinsic}
+    paths = {"long.jpg":["long.jpg"]}
+    homographies = {"long.jpg":np.eye(3)}
+    alignment,attempts,attempted = {},[],set()
+    pending = [name for name in names if name != "long.jpg"]
+    while pending:
+        progress = False
+        for target in list(pending):
+            # Prefer the original direct calibration; use a calibrated neighboring
+            # lens if that pair fails. A later pass also supports long->close->mid.
+            for source in list(cameras):
+                if (source,target) in attempted:
+                    continue
+                attempted.add((source,target))
+                print(f"[Lens alignment] {source} -> {target}",flush=True)
+                try:
+                    k,relative_r,stats = match_lens(images[source],images[target],intrinsics[source])
+                except (ValueError,cv2.error) as error:
+                    attempts.append(dict(source=source,target=target,status="failed",error=str(error),
+                                         diagnostics=getattr(error,"diagnostics",{})))
+                    print(f"[Lens alignment] failed {source} -> {target}: {error}",flush=True)
+                    continue
+                cameras[target] = relative_r@cameras[source]
+                intrinsics[target] = k
+                paths[target] = paths[source]+[target]
+                h = k@relative_r@np.linalg.inv(intrinsics[source])
+                homographies[target] = h@homographies[source]
+                attempts.append(dict(source=source,target=target,status="ok"))
+                alignment[target] = dict(stats,source_image=source,path=paths[target],
+                                         homography_long_to_target=homographies[target].tolist())
+                pending.remove(target)
+                progress = True
+                print(f"[Lens alignment] accepted {' -> '.join(paths[target])}",flush=True)
+                break
+        if not progress:
+            failed_pairs = "; ".join(f"{a['source']} -> {a['target']}: {a['error']}"
+                                     for a in attempts if a["status"] == "failed")
+            raise LensAlignmentError(f"Cannot align {pending}. {failed_pairs}",
+                                     dict(attempts=attempts,completed_matches=alignment))
+    for stats in alignment.values():
+        stats["pair_attempts"] = attempts
+    return (np.stack([cameras[name] for name in names]),
+            np.stack([intrinsics[name] for name in names]),alignment)
 
 
 def unproject(uv, depth, intrinsic, extrinsic):
@@ -242,19 +291,13 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     # Nested DA3 scales BOTH depth and extrinsic translations. Unlike its Gaussian
     # output (created before that scaling), these must be used together directly.
     long_native_k = resize_intrinsics(long_k,hw,images["long.jpg"].shape[:2])
-    cameras,pixel_ks,alignment = [long_e],[long_native_k],{}
-    for name in names[1:]:
-        try:
-            k,relative_r,alignment[name] = match_lens(images["long.jpg"],images[name],long_native_k)
-        except (ValueError,cv2.error) as error:
-            with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:
-                json.dump(dict(status="failed",stage=f"{name} alignment",error=str(error),
-                               completed_matches=alignment,
-                               diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
-            raise
-        cameras.append(relative_r@long_e)
-        pixel_ks.append(k)
-    cameras,pixel_ks = np.stack(cameras),np.stack(pixel_ks)
+    try:
+        cameras,pixel_ks,alignment = calibrate_lenses(images,long_e,long_native_k)
+    except (ValueError,cv2.error) as error:
+        with open(output_dir/"pointcloud_stats.json","w",encoding="utf-8") as file:
+            json.dump(dict(status="failed",stage="lens alignment",error=str(error),
+                           diagnostics=getattr(error,"diagnostics",{})),file,indent=2)
+        raise
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
                           for name,k in zip(images,pixel_ks)])
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(

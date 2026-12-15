@@ -52,6 +52,33 @@ class ArrayTensor(np.ndarray):
 
 
 class LongGeometryTest(unittest.TestCase):
+    def test_center_crop_retry_restores_original_pixel_coordinates(self):
+        rng = np.random.default_rng(43)
+        base = rng.integers(0,256,(400,512,3),dtype=np.uint8)
+        base = cv2.GaussianBlur(base,(3,3),.6)
+        k = np.array([[500.,0,256],[0,500.,200],[0,0,1.]])
+        expected = k.copy()
+        expected[:2,:2] *= 2
+        h = expected@np.linalg.inv(k)
+        target = cv2.warpPerspective(base,h,(512,400))
+        original = lg._match_lens_once
+        calls = []
+        def attempt(source,target,source_k):
+            calls.append(source_k.copy())
+            if len(calls) == 1:
+                raise ValueError("Only 0 mutual SIFT matches; need 20")
+            return original(source,target,source_k)
+        with patch.object(lg,"_match_lens_once",side_effect=attempt):
+            found,rotation,stats = lg.match_lens(base,target,k)
+        self.assertEqual(stats["matching_strategy"],"center_crop")
+        self.assertEqual(stats["scale_attempts"][0]["status"],"failed")
+        grid = np.float64([[[220,160],[280,240],[256,200]]])
+        predicted = found@rotation@np.linalg.inv(k)
+        np.testing.assert_allclose(cv2.perspectiveTransform(grid,predicted),
+                                   cv2.perspectiveTransform(grid,h),atol=1)
+        np.testing.assert_allclose(cv2.perspectiveTransform(grid,np.asarray(stats["homography"])),
+                                   cv2.perspectiveTransform(grid,h),atol=1)
+
     def setUp(self):
         self.k = np.array([[400., 0, 160], [0, 410., 120], [0, 0, 1]])
         self.e = np.eye(4)[:3]

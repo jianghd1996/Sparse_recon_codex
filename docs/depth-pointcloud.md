@@ -82,3 +82,23 @@ CPU tests include projection/back-projection, invalid / discontinuous depth,
 pixel colors, ordinary PLY layout, nearest-depth occlusion, point radius,
 depth-only model orchestration and a complete synthetic export / MP4 readback.
 Real DA3 GPU inference and scene-specific image matching require a server run.
+
+
+## Cross-focal-length matching fallback
+
+Direct pairs remain preferred. If a full-image pair fails, the matcher retries
+center crops of the source (1.5x, 2x, 3x, 4x, 6x, 8x), resized to comparable target
+matching resolution. Crop offsets, scale, source intrinsics and diagnostic
+homographies are converted consistently back to original pixel coordinates.
+The mutual-match, 20-inlier, coverage and reprojection-error requirements are
+unchanged; this does not accept an unverified camera when SIFT returns zero.
+
+If long-to-close cannot be matched, calibration can use long-to-mid-to-close.
+If long-to-mid fails but long-to-close succeeds, close can likewise bridge mid.
+Each relative rotation is composed with the calibrated source pose, preserving
+a shared optical center. No guessed focal length or independent depth is used.
+
+The console names each attempted image pair and the accepted path. Successful
+`pointcloud_stats.json` alignment entries include `path`, `source_image`,
+`pair_attempts` and `homography_long_to_target`. If no verified path is possible,
+the failure JSON includes all failed pairs and each crop / fit diagnostic.

@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 
 MATCH_MAX_SIDE = 1600
 SIFT_FEATURES = 12000
+CROP_MATCH_FACTORS = (1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
 RATIO_TEST = 0.75
 RANSAC_PIXELS = 3.0  # measured in the resized target matching image
 MIN_INLIERS = 20
@@ -196,7 +197,7 @@ def _matching_image(rgb):
     return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY), np.diag([size[0] / w, size[1] / h, 1.0])
 
 
-def match_lens(base_rgb, target_rgb, base_intrinsic):
+def _match_lens_once(base_rgb, target_rgb, base_intrinsic):
     """Mutual SIFT + RANSAC; reject failure instead of inventing camera parameters."""
     source, source_scale = _matching_image(base_rgb)
     target, target_scale = _matching_image(target_rgb)
@@ -243,6 +244,49 @@ def match_lens(base_rgb, target_rgb, base_intrinsic):
     k = np.linalg.inv(target_scale) @ k_small
     diagnostics.update(fit_stats, intrinsic=k.tolist())
     return k, rotation, diagnostics
+
+
+def match_lens(base_rgb, target_rgb, base_intrinsic):
+    """Try the full image, then centered source crops to bridge focal-length gaps.
+
+    All attempts retain mutual matching, inlier, coverage and camera-fit checks.
+    Crop pixels / intrinsics are transformed back to the original source frame.
+    """
+    h,w = base_rgb.shape[:2]
+    attempts = []
+    for factor in (1.0,) + CROP_MATCH_FACTORS:
+        cw,ch = max(1,round(w/factor)),max(1,round(h/factor))
+        if min(cw,ch) < 32 and factor != 1:
+            continue
+        left,top = (w-cw)//2,(h-ch)//2
+        transform = np.array([[1.,0,-left],[0,1.,-top],[0,0,1.]])
+        source = base_rgb[top:top+ch,left:left+cw]
+        if factor != 1:
+            # Match crop and target at comparable image sizes: changing the crop
+            # alone would not bridge the feature-scale gap for a telephoto view.
+            side = min(MATCH_MAX_SIDE,max(target_rgb.shape[:2]))
+            scale = side/max(ch,cw)
+            size = (max(1,round(cw*scale)),max(1,round(ch*scale)))
+            source = cv2.resize(source,size,interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+            transform = np.diag([size[0]/cw,size[1]/ch,1.])@transform
+        try:
+            k,r,stats = _match_lens_once(
+                source,target_rgb,transform@base_intrinsic)
+        except (ValueError,cv2.error) as error:
+            attempts.append(dict(crop_factor=factor,status="failed",error=str(error),
+                                 diagnostics=getattr(error,"diagnostics",{})))
+            continue
+        stats = dict(stats)
+        if "homography" in stats:
+            stats["homography"] = (np.asarray(stats["homography"])@transform).tolist()
+        if "source_match_scale" in stats:
+            stats["source_match_scale"] = (np.asarray(stats["source_match_scale"])@transform).tolist()
+        attempts.append(dict(crop_factor=factor,status="ok"))
+        stats.update(matching_strategy="full" if factor == 1 else "center_crop",
+                     source_crop_box=[left,top,left+cw,top+ch],scale_attempts=attempts)
+        return k,r,stats
+    detail = "; ".join(f"crop={a['crop_factor']}: {a['error']}" for a in attempts)
+    raise LensAlignmentError(f"All scale-aware SIFT attempts failed: {detail}",dict(attempts=attempts))
 
 
 def _sample(rgb, uv):

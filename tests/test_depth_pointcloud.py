@@ -19,6 +19,54 @@ pc = importlib.import_module("depth_anything_3.utils.depth_pointcloud")
 
 
 class DepthPointCloudTest(unittest.TestCase):
+    def test_close_alignment_composes_through_mid_with_same_optical_center(self):
+        images = {name:np.full((8,8,3),value,np.uint8)
+                  for name,value in [("long.jpg",1),("mid.jpg",2),("close.jpg",3)]}
+        k = np.array([[500.,0,320],[0,510.,240],[0,0,1.]])
+        km,kc = k.copy(),k.copy()
+        km[:2,:2] *= 2
+        kc[:2,:2] *= 4
+        e = np.column_stack([Rotation.from_rotvec([.1,.02,-.03]).as_matrix(),[1.,2.,3.]])
+        r1 = Rotation.from_rotvec([.02,.01,0]).as_matrix()
+        r2 = Rotation.from_rotvec([0,.01,.03]).as_matrix()
+        def match(source,target,source_k):
+            pair = int(source[0,0,0]),int(target[0,0,0])
+            if pair == (1,2):
+                return km,r1,dict(inliers=40)
+            if pair == (1,3):
+                raise ValueError("Only 0 mutual SIFT matches; need 20")
+            self.assertEqual(pair,(2,3))
+            np.testing.assert_allclose(source_k,km)
+            return kc,r2,dict(inliers=50)
+        with patch.object(pc,"match_lens",side_effect=match):
+            cameras,ks,stats = pc.calibrate_lenses(images,e,k)
+        np.testing.assert_allclose(cameras[2],r2@r1@e)
+        np.testing.assert_allclose(ks[2],kc)
+        self.assertEqual(stats["close.jpg"]["path"],["long.jpg","mid.jpg","close.jpg"])
+        np.testing.assert_allclose(stats["close.jpg"]["homography_long_to_target"],
+                                   kc@r2@r1@np.linalg.inv(k))
+        centers = [-camera[:,:3].T@camera[:,3] for camera in cameras]
+        np.testing.assert_allclose(centers,np.tile(centers[0],(3,1)),atol=1e-10)
+        json.dumps(stats)  # diagnostics contain no circular references
+
+    def test_mid_can_be_reached_via_close_and_failed_pairs_are_not_guessed(self):
+        images = {name:np.full((8,8,3),value,np.uint8)
+                  for name,value in [("long.jpg",1),("mid.jpg",2),("close.jpg",3)]}
+        k,e = np.eye(3),np.eye(4)[:3]
+        def match(source,target,source_k):
+            if (int(source[0,0,0]),int(target[0,0,0])) == (1,2):
+                raise ValueError("no matches")
+            return source_k,np.eye(3),{}
+        with patch.object(pc,"match_lens",side_effect=match):
+            _,_,stats = pc.calibrate_lenses(images,e,k)
+        self.assertEqual(stats["mid.jpg"]["path"],["long.jpg","close.jpg","mid.jpg"])
+        with patch.object(pc,"match_lens",side_effect=ValueError("no matches")):
+            with self.assertRaises(pc.LensAlignmentError) as caught:
+                pc.calibrate_lenses(images,e,k)
+        self.assertEqual(len(caught.exception.diagnostics["attempts"]),2)
+        self.assertIn("long.jpg -> mid.jpg",str(caught.exception))
+        self.assertIn("long.jpg -> close.jpg",str(caught.exception))
+
     def scene(self,depth=None,three_lenses=False):
         depth = np.full((8,10),4.) if depth is None else depth
         k = np.array([[8.,0,4.5],[0,8.,3.5],[0,0,1.]])
