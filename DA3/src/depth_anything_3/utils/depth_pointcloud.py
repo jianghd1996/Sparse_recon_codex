@@ -599,6 +599,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
         output_dir/"long_to_close_alpha.mp4",frame_count=video_frames,fps=24)
     stats.update(status="ok",render_backend="torch_scatter",render_device=actual_render_device,infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
                  input_hw={name:list(image.shape[:2]) for name,image in images.items()},
+                 input_image_paths={name:str(Path(by_name[name]).resolve()) for name in images},
                  replacement_depth_tolerance=REPLACEMENT_DEPTH_TOLERANCE,
                  replacement_feather_fraction=FEATHER_FRACTION,
                  point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,

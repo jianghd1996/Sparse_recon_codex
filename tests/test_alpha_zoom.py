@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -93,6 +94,41 @@ class AlphaZoomTest(unittest.TestCase):
                     self.assertEqual(im.size,(41,31))
                 self.assertTrue((Path(temp)/'alpha_preview'/f'{stem}_weights.png').is_file())
             self.assertEqual(json.loads(path.with_suffix('.json').read_text())['fps'],12)
+
+    def test_batch_empty_run_list_selection_skip_and_recorded_input_directory(self):
+        spec = importlib.util.spec_from_file_location("alpha_batch_entry",ROOT/'run_alpha_blending.py')
+        entry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entry)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for case,subdir in [('a','image_icc'),('b','image_three_lens')]:
+                image_dir = root/case/subdir
+                image_dir.mkdir(parents=True)
+                for name in a.LENS_NAMES:
+                    (image_dir/name).touch()
+                stats_dir = root/case/'depth_pointcloud'
+                stats_dir.mkdir()
+                (stats_dir/'pointcloud_stats.json').write_text('{}')
+            (root/'empty').mkdir()
+            with patch.object(entry,'render_from_stats',return_value={}) as render:
+                results = entry.run_batch(root,run_list=[])
+                self.assertEqual([r['status'] for r in results],['ok','ok','skipped'])
+                self.assertEqual(render.call_count,2)
+                self.assertEqual(render.call_args_list[0].args[0],root/'a/image_icc')
+                self.assertEqual(render.call_args_list[1].args[0],root/'b/image_three_lens')
+                render.reset_mock()
+                selected = entry.run_batch(root,run_list=['b'])
+                self.assertEqual([r['case'] for r in selected],['b'])
+                self.assertEqual(render.call_count,1)
+                skipped = entry.run_batch(root,run_list=['a','b'],skip_list=['b'])
+                self.assertEqual([r['case'] for r in skipped],['a'])
+            # A recorded staging directory overrides a stale ICC output directory.
+            for name in a.LENS_NAMES:
+                (root/'b'/'image_icc').mkdir(exist_ok=True)
+                (root/'b'/'image_icc'/name).touch()
+            stats = dict(input_image_paths={name:'/old/server/image_three_lens/'+name for name in a.LENS_NAMES})
+            self.assertEqual(entry.find_image_dir(root/'b',stats),root/'b/image_three_lens')
+            self.assertEqual(entry.find_image_dir(root/'b',stats,'image_icc'),root/'b/image_icc')
 
     def test_standalone_entrypoint_uses_cached_cameras_without_gpu_or_da3(self):
         images,cameras,ks = self.scene((32,40))

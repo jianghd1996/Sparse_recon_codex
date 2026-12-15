@@ -72,9 +72,9 @@ if __name__ == "__main__":
 
     skip_list = []
     # work_dir = "/mnt/DataPart/PrivateSpace/wujinxiao/00_data/00_0829_synchaisi_image"
-    work_dir = "/mnt/DataPart/PrivateSpace/jianghongda/data/test/"
+    work_dir = "/mnt/DataPart/PrivateSpace/jianghongda/data/00_1209_long_mid_short/"
     run_list = os.listdir(work_dir)
-    run_list = ["1张_vehicle"]
+    run_list = []
 
     for item in sorted(os.listdir(work_dir)):
         if len(run_list) != 0 and item not in run_list:

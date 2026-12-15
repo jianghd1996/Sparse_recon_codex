@@ -44,3 +44,31 @@ Additional outputs:
 
 Tune `ALPHA_FEATHER_FRACTION` (default 0.08) and `ALPHA_MASK_SIGMA_FRACTION`
 (default 0.01) in `DA3/src/depth_anything_3/utils/alpha_zoom.py`.
+
+## Batch entry like run_test_service.py
+
+Running `python run_alpha_blending.py` without flags uses the settings at the
+bottom of that script:
+
+```python
+work_dir = "/mnt/DataPart/PrivateSpace/jianghongda/data/00_1209_long_mid_short/"
+run_list = []  # all immediate case subdirectories; or ["car"]
+skip_list = []
+image_subdir = None
+```
+
+Each case reuses `depth_pointcloud/pointcloud_stats.json`, writing its alpha video
+next to it. No DA3 or point-cloud model runs. Missing calibration is reported and
+skipped; failed cases are reported while remaining cases continue.
+
+Input selection prefers the recorded image directory (new pipeline runs save
+`input_image_paths`); legacy statistics fall back to `image_icc`,
+`image_three_lens`, then `image`. The selected path is printed for each case.
+Set `image_subdir = "image_three_lens"` (or `"image_icc"`) to force a directory
+if old outputs exist from a different preprocessing configuration. The original
+single-case CLI remains supported. `--work-dir /another/root` overrides the batch
+root while retaining the script's run/skip filters.
+
+The original `run_test_service.py` also remains valid: its full DA3/point-cloud
+flow already writes the additional alpha video, and its default root now matches
+the directory above with `run_list = []`.
