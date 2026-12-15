@@ -1,5 +1,6 @@
 """DA3 depth -> pixel-colored XYZRGB -> CPU Z-buffer previews; no Gaussians."""
 import json
+import time
 from pathlib import Path
 
 import cv2
@@ -286,33 +287,53 @@ def zoom_path(cameras, intrinsics, frame_count):
     return extr,ks
 
 
-def save_zoom_video(points, colors, cameras, intrinsics, image_hw, path, frame_count=81, fps=24):
+def save_zoom_video(points, colors, cameras, intrinsics, image_hw, path, frame_count=81, fps=24,
+                    renderer=None, render_device=None):
+    from .pointcloud_gpu import TorchPointRenderer
     h,w = map(int,image_hw)
     poses,ks = zoom_path(cameras,intrinsics,frame_count)
+    owned_renderer = renderer is None
+    if owned_renderer:
+        renderer = TorchPointRenderer(points,colors,device=render_device)
     path = Path(path)
     writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*"mp4v"),fps,(w+w%2,h+h%2))
     if not writer.isOpened():
         writer.release()
+        if owned_renderer:
+            renderer.close()
         raise RuntimeError(f"Cannot open point-cloud video {path}")
+    render_seconds,encode_seconds = 0.,0.
     try:
         for i,(e,k) in enumerate(zip(poses,ks)):
-            rgb,_ = render_points(points,colors,e,k,(h,w))
+            start = time.perf_counter()
+            rgb,_ = renderer.render(e,k,(h,w),radius=POINT_RADIUS,download_depth=False)
+            render_seconds += time.perf_counter()-start  # image readback synchronizes CUDA
+            start = time.perf_counter()
             frame = cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
             if h%2 or w%2:
                 frame = cv2.copyMakeBorder(frame,0,h%2,0,w%2,cv2.BORDER_CONSTANT)
             writer.write(frame)
+            encode_seconds += time.perf_counter()-start
             if i == 0 or (i+1)%10 == 0 or i+1 == frame_count:
                 print(f"[Point-cloud zoom] {i+1}/{frame_count}",flush=True)
     finally:
+        start = time.perf_counter()
         writer.release()
+        encode_seconds += time.perf_counter()-start
+        if owned_renderer:
+            renderer.close()
     if not path.is_file() or path.stat().st_size == 0:
         raise RuntimeError(f"Empty point-cloud video {path}")
     with open(path.with_suffix(".json"),"w",encoding="utf-8") as file:
         json.dump(dict(fps=fps,frame_count=frame_count,extrinsics=poses.tolist(),
-                       intrinsics=ks.tolist()),file,indent=2)
+                       intrinsics=ks.tolist(),render_device=str(renderer.device),
+                       render_and_download_seconds=render_seconds,encode_seconds=encode_seconds),
+                  file,indent=2)
+    print(f"[Point-cloud video] device={renderer.device}; render+download={render_seconds:.3f}s; "
+          f"CPU encode={encode_seconds:.3f}s",flush=True)
 
 
-def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
+def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, render_device=None):
     names = ("long.jpg","mid.jpg","close.jpg")
     selected = select_lens_images(image_paths,active_names=names)
     by_name = {Path(path).name:path for path in selected}
@@ -356,36 +377,48 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81):
     Image.fromarray(depth_vis).save(output_dir/"long_depth.png")
     preview = output_dir/"preview"
     preview.mkdir(exist_ok=True)
+    from .pointcloud_gpu import TorchPointRenderer
     coverage = {}
-    for name,e,k in zip(images,cameras,render_ks):
-        stem = Path(name).stem
-        view_hw = images[name].shape[:2]
-        original,_ = render_points(baseline,baseline_rgb,e,k,view_hw)
-        mid_render,_ = render_points(mid_points,mid_colors,e,k,view_hw)
-        fused,rendered_depth = render_points(points,colors,e,k,view_hw)
-        Image.fromarray(fused).save(preview/f"{stem}.png")
-        Image.fromarray(original).save(preview/f"{stem}_long_only.png")
-        Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
-        Image.fromarray((np.isfinite(rendered_depth)*255).astype(np.uint8)).save(preview/f"{stem}_coverage.png")
-        np.save(preview/f"{stem}_depth.npy",rendered_depth)
-        reference = Image.fromarray(images[name])
-        panels = [reference,Image.fromarray(original),Image.fromarray(mid_render),Image.fromarray(fused)]
-        comparison = Image.new("RGB",(4*view_hw[1],view_hw[0]+24))
-        draw = ImageDraw.Draw(comparison)
-        for i,(label,panel) in enumerate(zip(["input","long only","long + mid","long + mid + close"],panels)):
-            comparison.paste(panel,(i*view_hw[1],24))
-            draw.text((i*view_hw[1]+4,5),label,fill="white")
-        comparison.save(preview/f"{stem}_compare.png")
-        coverage[stem] = float(np.isfinite(rendered_depth).mean())
-    # Video requires a fixed canvas: use long's original resolution and scale
-    # the other cameras' pixel intrinsics to that canvas to preserve their FOV.
-    video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
-                         for name,k in zip(images,pixel_ks)])
-    if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
-        raise ValueError("Video requires at least two baseline frames and positive slowdown")
-    video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
-    save_zoom_video(points,colors,cameras,video_ks,hw,output_dir/"long_to_close.mp4",video_frames)
-    stats.update(status="ok",infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
+    renderers = []
+    try:
+        for xyz,rgb in [(baseline,baseline_rgb),(mid_points,mid_colors),(points,colors)]:
+            renderers.append(TorchPointRenderer(xyz,rgb,device=render_device))
+        actual_render_device = str(renderers[-1].device)
+        print(f"[Point-cloud render] device={actual_render_device}; resident scenes="
+              f"{[renderer.count for renderer in renderers]}",flush=True)
+        for name,e,k in zip(images,cameras,render_ks):
+            stem = Path(name).stem
+            view_hw = images[name].shape[:2]
+            original,_ = renderers[0].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
+            mid_render,_ = renderers[1].render(e,k,view_hw,radius=POINT_RADIUS,download_depth=False)
+            fused,rendered_depth = renderers[2].render(e,k,view_hw,radius=POINT_RADIUS)
+            Image.fromarray(fused).save(preview/f"{stem}.png")
+            Image.fromarray(original).save(preview/f"{stem}_long_only.png")
+            Image.fromarray(mid_render).save(preview/f"{stem}_long_mid.png")
+            Image.fromarray((np.isfinite(rendered_depth)*255).astype(np.uint8)).save(preview/f"{stem}_coverage.png")
+            np.save(preview/f"{stem}_depth.npy",rendered_depth)
+            reference = Image.fromarray(images[name])
+            panels = [reference,Image.fromarray(original),Image.fromarray(mid_render),Image.fromarray(fused)]
+            comparison = Image.new("RGB",(4*view_hw[1],view_hw[0]+24))
+            draw = ImageDraw.Draw(comparison)
+            for i,(label,panel) in enumerate(zip(["input","long only","long + mid","long + mid + close"],panels)):
+                comparison.paste(panel,(i*view_hw[1],24))
+                draw.text((i*view_hw[1]+4,5),label,fill="white")
+            comparison.save(preview/f"{stem}_compare.png")
+            coverage[stem] = float(np.isfinite(rendered_depth).mean())
+        # Video requires a fixed canvas: use long's original resolution and scale
+        # the other cameras' pixel intrinsics to that canvas to preserve their FOV.
+        video_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],hw)
+                             for name,k in zip(images,pixel_ks)])
+        if frame_count < 2 or VIDEO_SLOWDOWN <= 0:
+            raise ValueError("Video requires at least two baseline frames and positive slowdown")
+        video_frames = max(2,int(round((frame_count-1)*VIDEO_SLOWDOWN))+1)
+        save_zoom_video(points,colors,cameras,video_ks,hw,output_dir/"long_to_close.mp4",video_frames,
+                        renderer=renderers[2])
+    finally:
+        for renderer in renderers:
+            renderer.close()
+    stats.update(status="ok",render_backend="torch_scatter",render_device=actual_render_device,infer_gs=False,input_names=list(images),depth_hw=list(model_hw),native_depth_hw=list(hw),alignment=alignment,
                  render_hw={name:list(image.shape[:2]) for name,image in images.items()},
                  video_hw=list(hw),video_frames=video_frames,video_fps=24,video_slowdown=VIDEO_SLOWDOWN,
                  extrinsics=cameras.tolist(),intrinsics_native=pixel_ks.tolist(),

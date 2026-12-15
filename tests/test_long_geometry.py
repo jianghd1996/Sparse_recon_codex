@@ -289,7 +289,7 @@ class LongGeometryTest(unittest.TestCase):
         def forward(images, **kwargs):
             calls["forward"] = images,kwargs
             return prediction,None
-        def pointcloud(pred,images,directory,frame_count):
+        def pointcloud(pred,images,directory,frame_count,render_device=None):
             calls["pointcloud"] = pred,images,directory,frame_count
             return dict(total_points=80,long_points=80,mid_points=0,close_points=0,coverage={})
         modules = {name:ModuleType(name) for name in [

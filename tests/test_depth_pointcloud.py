@@ -219,7 +219,8 @@ class DepthPointCloudTest(unittest.TestCase):
                 Image.fromarray(image).save(path)
                 paths.append(str(path))
             with patch.object(pc,"match_lens",side_effect=match):
-                stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5)
+                stats = pc.run_depth_pointcloud(prediction,paths,Path(temp)/"output",frame_count=5,
+                                                render_device="cpu")
             out = Path(temp)/"output"
             for name in ["long_only.ply","long_mid.ply","long_mid_close.ply","long_depth.npy","long_depth_native.npy","long_depth.png",
                          "long_to_close.mp4","long_to_close.json","pointcloud_stats.json"]:
@@ -229,6 +230,8 @@ class DepthPointCloudTest(unittest.TestCase):
                 with Image.open(out/"preview"/f"{name}.png") as rendered:
                     self.assertEqual(rendered.size,images[name+".jpg"].shape[1::-1])
             self.assertFalse(stats["infer_gs"])
+            self.assertEqual(stats["render_backend"],"torch_scatter")
+            self.assertEqual(stats["render_device"],"cpu")
             self.assertEqual(stats["input_names"],["long.jpg","mid.jpg","close.jpg"])
             self.assertEqual(stats["extrinsics"][0][2][3],-3)
             capture = cv2.VideoCapture(str(out/"long_to_close.mp4"))

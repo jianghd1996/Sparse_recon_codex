@@ -388,7 +388,7 @@ class run_DA3(object):
         logger.info(f"DA3 depth-only inference: {time.perf_counter()-start:.2f}s")
         start = time.perf_counter()
         stats = run_depth_pointcloud(prediction, images, args.gs_render_path,
-                                     frame_count=args.view_num)
+                                     frame_count=args.view_num,render_device=self.device)
         logger.info(f"Depth point-cloud export/render: {time.perf_counter()-start:.2f}s; "
                     f"long={stats['long_points']}, mid={stats['mid_points']}, close={stats['close_points']}, "
                     f"total={stats['total_points']}, coverage={stats['coverage']}")

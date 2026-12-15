@@ -30,7 +30,7 @@ and the existing input preprocessing settings remain in effect.
    Caps are `MAX_MID_POINTS=1000000` and `MAX_CLOSE_POINTS=1000000`, separately.
    Both lenses sample only the same long depth surface. Bilinear depth interpolation rejects invalid cells and cells
    with over 5% relative depth variation.
-5. Save plain binary XYZRGB PLY and render with a CPU Z-buffer. Each output
+5. Save plain binary XYZRGB PLY and render with a PyTorch CUDA Z-buffer. Each output
    pixel shows the nearest point; exact-depth ties favor later samples (close over mid over long).
    There are no opacity, scale, rotation, SH, Gaussian density or alpha layers.
 6. Render three views at their respective original image resolutions. Render a
@@ -42,8 +42,7 @@ DA3 nested-model output depth and extrinsic translations are scaled together.
 They are used directly: the Gaussian-specific translation / scale_factor
 conversion does **not** apply.
 
-The code uses only DA3 for depth, plus NumPy, SciPy, OpenCV and Pillow for the
-point-cloud flow. It does not call gsplat or run any video diffusion / 3DGS
+The code uses only DA3 for depth, plus NumPy, SciPy, OpenCV and Pillow for point-cloud construction / output and PyTorch CUDA for rasterization. It does not call gsplat or run any video diffusion / 3DGS
 optimization. Older Gaussian utilities remain in the repository for reference.
 
 ## Outputs
@@ -124,10 +123,44 @@ Odd video dimensions are padded by one pixel if required by the codec.
 The native long cloud contains one point for every finite positive pixel in
 `long_depth_native.npy`. Upsampling does not create measured geometric detail:
 geometry accuracy remains limited by the original DA3 prediction. Higher point
-counts and native-size renders require more CPU time and memory. Per-lens extra
+counts and native-size renders require more preprocessing time and GPU memory. Per-lens extra
 sample caps remain in effect for mid / close. Native depth upsampling works in
 row chunks to avoid creating full-image interpolation-weight tensors.
 
 `pointcloud_stats.json` records original `depth_hw`, `native_depth_hw`, each
 camera's `render_hw`, `video_hw`, actual `video_frames`, FPS and slowdown factor.
 Set `VIDEO_SLOWDOWN=1.0` to recover the previous path duration; the FPS stays 24.
+
+
+## GPU point-cloud renderer
+
+Still images and zoom videos now use `pointcloud_gpu.py` on the same CUDA device
+as DA3. Model inference is offloaded before rendering. XYZRGB tensors are
+uploaded once for each retained stage (long, long+mid, full three-lens cloud).
+The final scene is reused for every video frame; there are no per-frame scene
+uploads or CPU point projection / Z-buffer operations.
+
+Rendering uses PyTorch `scatter_reduce_`: minimum camera-space Z, then maximum
+point index among exact-depth ties. The latter preserves close-over-mid-over-long
+priority. Projection is chunked, valid projections are reused by both passes,
+and image-sized depth / winner buffers are cached. A 3x3 footprint at radius 1,
+native output sizes and the slower 161-frame / 24-FPS video stay unchanged.
+No gsplat, Gaussian fields or custom CUDA extension compilation is required.
+
+Only finished RGB frames are copied back for OpenCV encoding. Preview depth is
+also downloaded when saving depth / coverage images; video frames omit that
+transfer. The log and `long_to_close.json` separate render+download time from CPU
+encoding time. `pointcloud_stats.json` records `render_backend=torch_scatter`
+and the resolved `render_device`, normally `cuda:0`.
+
+CUDA is required by default, with no silent CPU fallback. An explicit CPU device
+exists only for numerical regression tests. Video encoding and PNG / PLY writing
+remain on CPU. Renderer tensors are released at the end or on error.
+
+Tests compare Torch and NumPy rasterization, including chunk boundaries, invalid
+points, off-center intrinsics, occlusion, exact-depth ties and buffer reuse. The
+same numerical test runs on CUDA when available:
+
+```bash
+python -m unittest discover -s tests -p test_pointcloud_gpu.py -v
+```
