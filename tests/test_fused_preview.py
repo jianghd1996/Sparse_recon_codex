@@ -76,6 +76,12 @@ class FusedPreviewTest(unittest.TestCase):
             as_tensor=tensor, zeros=lambda shape, **_:tensor(np.zeros(shape, np.float32)))
         def rasterization(**kwargs):
             captured.update(kwargs)
+            # Reproduce the old gsplat CUDA wrapper's background shape check:
+            # packed means2d has no camera axis; nonpacked has the view axis.
+            image_dims = () if kwargs["packed"] else kwargs["viewmats"].shape[:-2]
+            background = kwargs.get("backgrounds")
+            if background is not None:
+                assert background.shape == image_dims + (3,), background.shape
             h, w = kwargs["height"], kwargs["width"]
             return tensor(np.zeros((1,h,w,3))), tensor(np.full((1,h,w,1),.5)), {}
         with patch.dict(sys.modules, {"torch":fake_torch,
@@ -86,7 +92,8 @@ class FusedPreviewTest(unittest.TestCase):
         self.assertEqual(captured["means"].shape, (80,3))
         self.assertEqual(captured["colors"].shape, (80,4,3))
         self.assertEqual(captured["sh_degree"], 1)
-        self.assertTrue(captured["packed"])
+        self.assertFalse(captured["packed"])
+        self.assertIsNone(captured["backgrounds"])
         np.testing.assert_allclose(captured["Ks"][0], k)  # no forced centered principal point
         np.testing.assert_allclose(captured["opacities"], np.clip(gs.opacities[0],1e-6,1-1e-6))
         np.testing.assert_allclose(captured["scales"], gs.scales[0])

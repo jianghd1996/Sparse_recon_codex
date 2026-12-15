@@ -25,9 +25,12 @@ def _rasterize_camera(gaussians, extrinsic, intrinsic, image_hw):
             colors=gaussians.harmonics[0].detach().float().permute(0, 2, 1).contiguous(),
             viewmats=torch.as_tensor(view, device=device, dtype=torch.float32).unsqueeze(0),
             Ks=torch.as_tensor(intrinsic, device=device, dtype=torch.float32).unsqueeze(0),
-            backgrounds=torch.zeros((1, 3), device=device, dtype=torch.float32),
+            # None is gsplat's black background and avoids packed-background
+            # shape inconsistencies in older CUDA wrappers.
+            backgrounds=None,
             width=width, height=height, render_mode="RGB",
-            sh_degree=int(np.sqrt(bands)) - 1, packed=True,
+            # Match DA3's existing working single-camera rendering path.
+            sh_degree=int(np.sqrt(bands)) - 1, packed=False,
         )
     return (color[0].detach().float().cpu().numpy(),
             alpha[0].detach().float().cpu().numpy())
