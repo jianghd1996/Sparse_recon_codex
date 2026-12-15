@@ -111,13 +111,21 @@ class AlphaZoomRenderer:
 
 
 def save_alpha_zoom_video(images, cameras, native_intrinsics, path_intrinsics, image_hw,
-                          path, frame_count=161, fps=24):
+                          path, frame_count=161, fps=24, sample_dir=None, sample_count=40):
     from .depth_pointcloud import zoom_path
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("FPS must be positive")
     h,w = map(int,image_hw)
     poses,ks = zoom_path(cameras,path_intrinsics,frame_count)
     renderer = AlphaZoomRenderer(images,cameras,native_intrinsics)
+    sample_indices = []
+    if sample_dir is not None:
+        if sample_count < 1:
+            raise ValueError("Sample count must be positive")
+        sample_dir = Path(sample_dir)
+        sample_dir.mkdir(parents=True,exist_ok=True)
+        sample_indices = np.linspace(0,frame_count-1,min(sample_count,frame_count),dtype=int).tolist()
+    sample_set = set(sample_indices)
     path = Path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
     preview = path.parent/"alpha_preview"
@@ -135,6 +143,8 @@ def save_alpha_zoom_video(images, cameras, native_intrinsics, path_intrinsics, i
             rgb,weights,valid = renderer.render(e,k,(h,w))
             render_seconds += time.perf_counter()-start
             coverages.append(float(valid.mean()))
+            if index in sample_set:
+                Image.fromarray(rgb).save(sample_dir/f"alpha_{index:06d}.png")
             for snapshot_index,name in snapshots:
                 if index == snapshot_index:
                     Image.fromarray(rgb).save(preview/f"{name}.png")
@@ -161,7 +171,9 @@ def save_alpha_zoom_video(images, cameras, native_intrinsics, path_intrinsics, i
                  blend_order=list(images),weights_rgb=["long","mid","close"],
                  learned_fusion=False,optical_flow=False,depth_reprojection=False,
                  render_backend="opencv_cpu",render_seconds=render_seconds,encode_seconds=encode_seconds,
-                 coverage=coverages,extrinsics=poses.tolist(),intrinsics=ks.tolist())
+                 coverage=coverages,extrinsics=poses.tolist(),intrinsics=ks.tolist(),
+                 sample_indices=sample_indices,
+                 sampled_images=[f"alpha_{index:06d}.png" for index in sample_indices])
     with open(path.with_suffix(".json"),"w",encoding="utf-8") as file:
         json.dump(stats,file,indent=2)
     print(f"[Alpha zoom] saved {path}; render={render_seconds:.2f}s; encode={encode_seconds:.2f}s",flush=True)
