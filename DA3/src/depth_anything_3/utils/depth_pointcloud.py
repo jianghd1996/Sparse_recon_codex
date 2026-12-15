@@ -223,7 +223,8 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         mh,mw = image.shape[:2]
         colors = _paint(points,colors,cameras[lens],pixel_ks[lens],image)
         budget = MAX_CLOSE_POINTS if name == "close.jpg" else MAX_MID_POINTS
-        own_depth = close_depth is not None and name == "close.jpg"
+        exclusive_close = name == "close.jpg"
+        own_depth = close_depth is not None and exclusive_close
         step = 1 if own_depth else max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
         yy,xx = np.meshgrid(np.arange(step/2-.5,mh if own_depth else mh-1,step),
                             np.arange(step/2-.5,mw if own_depth else mw-1,step),indexing="ij")
@@ -267,8 +268,10 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
             # Close owns valid interior pixels even when its refined surface
             # differs from old long/mid depths; retain coarse points only in gaps.
             support_depth = np.where(valid_lens,target_z_all,np.inf)
+        # Close texture ownership does not depend on independent depth fitting.
+        # A geometry fallback must not re-enable coarse long/mid disk leakage.
         remove = replacement_mask(points,cameras[lens],pixel_ks[lens],(mh,mw),
-                                  yy.shape,step,support_depth.reshape(yy.shape),exclusive=own_depth)
+                                  yy.shape,step,support_depth.reshape(yy.shape),exclusive=exclusive_close)
         target_uv,source = target_uv[valid_lens],source[valid_lens]
         supported_long = long_valid[valid_lens]
         removed = int(remove.sum())
@@ -289,11 +292,11 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         radii = np.concatenate([radii,new_radii])
         source_ids = np.concatenate([source_ids,np.full(len(new_points),lens,np.uint8)])
         regions[lens] = dict(extrinsic=cameras[lens],intrinsic=pixel_ks[lens],image_hw=(mh,mw),
-                             feather_fraction=FEATHER_FRACTION,exclusive=own_depth)
+                             feather_fraction=FEATHER_FRACTION,exclusive=exclusive_close)
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
                           geometry_source="close DA3 aligned to long" if own_depth else "long depth",
-                          own_depth_pixels=own_used,exclusive_interior=own_depth,
+                          own_depth_pixels=own_used,exclusive_interior=exclusive_close,
                           rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
         stats[f"{label}_points"] = len(new_points)

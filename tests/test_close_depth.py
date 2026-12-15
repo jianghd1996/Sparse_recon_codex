@@ -49,6 +49,24 @@ class CloseDepthTest(unittest.TestCase):
             np.testing.assert_allclose(reference,target,rtol=1e-5)
             self.assertTrue((Path(tmp)/'close_depth_alignment.json').exists())
 
+    def test_depth_fallback_keeps_close_texture_exclusive(self):
+        h,w = 32,40
+        k = np.array([[32.,0,20],[0,32.,16],[0,0,1.]])
+        ks = np.stack([k,k.copy(),k.copy()]);ks[1,:2,:2] *= 2;ks[2,:2,:2] *= 4
+        cameras = np.repeat(np.eye(4)[None,:3],3,axis=0)
+        images = {n:np.full((h,w,3),c,np.uint8) for n,c in
+                  [('long.jpg',[255,0,0]),('mid.jpg',[0,0,255]),('close.jpg',[0,255,0])]}
+        result = pc.build_cloud(np.full((h,w),4.),k,cameras,ks,images,
+                                return_stages=True,close_depth=None)
+        stats,stages = result[-2:]
+        self.assertEqual(stats['lenses']['close']['geometry_source'],'long depth')
+        self.assertEqual(stats['lenses']['close']['own_depth_pixels'],0)
+        self.assertTrue(stats['lenses']['close']['exclusive_interior'])
+        self.assertTrue(stages['_regions']['close'][2]['exclusive'])
+        self.assertFalse(stages['_regions']['close'][1]['exclusive'])
+        # Fallback preserves geometry instead of accepting unreliable close depth.
+        np.testing.assert_allclose(result[2][:,2],4.)
+
     def test_refinement_adds_native_close_pixels_and_replaces_old_surface(self):
         h,w = 32,40
         k = np.array([[32.,0,20],[0,32.,16],[0,0,1.]])
