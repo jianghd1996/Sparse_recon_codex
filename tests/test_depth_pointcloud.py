@@ -292,11 +292,12 @@ class DepthPointCloudTest(unittest.TestCase):
             self.assertEqual(stats["depth_hw"],list(depth.shape))
             self.assertEqual(stats["native_depth_hw"],[64,80])
             self.assertEqual(stats["video_frames"],9)
-            self.assertEqual(stats["close_depth_alignment"]["status"],"aligned")
-            self.assertAlmostEqual(stats["close_depth_alignment"]["scale"],2.)
+            self.assertEqual(stats["close_depth_guidance"]["status"],"guidance_only")
+            self.assertFalse(stats["close_depth_guidance"]["scale_fitting"])
+            self.assertEqual(stats["lenses"]["close"]["own_depth_pixels"],0)
             self.assertEqual(stats["close_sample_step"],1)
-            for artifact in ["close_depth.npy","close_depth_native.npy","close_depth_aligned.npy",
-                             "close_depth_alignment.json","close_depth_compare.png"]:
+            for artifact in ["close_depth.npy","close_depth_native.npy","close_depth_edges.png",
+                             "close_depth_guidance.json","close_depth_guidance.png"]:
                 self.assertTrue((out/artifact).is_file(),artifact)
             camera_path = json.loads((out/"long_to_close.json").read_text())
             native_k = pc.resize_intrinsics(k,depth.shape,(64,80))

@@ -364,7 +364,7 @@ class run_DA3(object):
         self.device = device
     
     def infer(self, args):
-        """Depth-only three-lens experiment: no Gaussian head or gsplat rendering."""
+        """Long geometry with close-depth edge guidance; no Gaussian head or gsplat rendering."""
         from depth_anything_3.utils.long_geometry import select_lens_images
         from depth_anything_3.utils.depth_pointcloud import run_depth_pointcloud
 
@@ -389,7 +389,7 @@ class run_DA3(object):
                 use_ray_pose=True, process_res=840, process_res_method="upper_bound_resize")
             if isinstance(close_prediction, tuple):
                 close_prediction = close_prediction[0]
-            logger.info(f"DA3 independent close depth: {time.perf_counter()-close_start:.2f}s")
+            logger.info(f"DA3 close depth guidance: {time.perf_counter()-close_start:.2f}s")
         finally:
             self.model.to("cpu")
             gc.collect()

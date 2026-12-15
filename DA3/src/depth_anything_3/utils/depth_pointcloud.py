@@ -214,7 +214,7 @@ def replacement_mask(points, camera, intrinsic, image_hw, sampling_hw, step, sam
     return mask
 
 
-def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, close_depth=None):
+def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, close_guidance=None):
     """Pixel-colored surface samples in long -> mid -> close priority order."""
     names = list(images)
     if names[0] != "long.jpg" or len(names) != len(cameras) or len(names) != len(pixel_ks):
@@ -245,7 +245,7 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         colors = _paint(points,colors,cameras[lens],pixel_ks[lens],image)
         budget = MAX_CLOSE_POINTS if name == "close.jpg" else MAX_MID_POINTS
         exclusive_close = name == "close.jpg"
-        own_depth = close_depth is not None and exclusive_close
+        guided_close = close_guidance is not None and exclusive_close
         step = 1 if exclusive_close else max(1,int(np.ceil(np.sqrt(mh*mw/budget))))
         yy,xx = np.meshgrid(np.arange(step/2-.5,mh if exclusive_close else mh-1,step),
                             np.arange(step/2-.5,mw if exclusive_close else mw-1,step),indexing="ij")
@@ -256,43 +256,25 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
         source = np.full((len(target_uv),2),np.nan)
         source[forward] = mapped[forward,:2]/mapped[forward,2:3]
         nearest_filled = 0
-        if exclusive_close:
+        guide_stats = dict(guided_pixels=0,edge_selected_pixels=0,unmatched_guidance_pixels=0)
+        if guided_close:
+            if np.shape(close_guidance) != (mh,mw):
+                raise ValueError("Close depth guidance must match native close image size")
+            from .close_depth import sample_guided_long_depth
+            long_valid,long_z,guide_stats = sample_guided_long_depth(
+                depth,source,target_uv,np.linalg.inv(mapping),close_guidance)
+            nearest_filled = guide_stats["nearest_depth_fallback_pixels"]
+        elif exclusive_close:
             long_valid,long_z,nearest_filled = sample_close_surface(depth,source)
         else:
             long_valid,long_z = sample_surface(depth,source)
         long_target_z = np.full(len(target_uv),np.nan)
         old_xyz = unproject(source[long_valid],long_z,long_k,cameras[0])
         _,long_target_z[long_valid] = project(old_xyz,cameras[lens],pixel_ks[lens])
-        if own_depth:
-            if np.shape(close_depth) != (mh,mw):
-                raise ValueError("Aligned close depth must match native close image size")
-            own_z = np.asarray(close_depth)[target_uv[:,1].astype(int),target_uv[:,0].astype(int)]
-            own_valid = np.isfinite(own_z)&(own_z > 0)
-            blend = _feather(target_uv,(mh,mw))
-            # Missing close depth falls back to long. Missing long is filled only
-            # in the close interior, where no geometric edge transition is needed.
-            target_z_all = long_target_z.copy()
-            both = long_valid&own_valid
-            target_z_all[both] = ((1-blend[both])*long_target_z[both]+
-                                  blend[both]*own_z[both])
-            fill = ~long_valid&own_valid&(blend >= 1-1e-6)
-            target_z_all[fill] = own_z[fill]
-            valid_lens = np.isfinite(target_z_all)&(target_z_all > 0)
-            new_points = unproject(target_uv[valid_lens],target_z_all[valid_lens],
-                                   pixel_ks[lens],cameras[lens]).astype(np.float32)
-            own_used = int((both&(blend > 0)|fill).sum())
-        else:
-            valid_lens = long_valid
-            new_points = old_xyz.astype(np.float32)
-            own_used = 0
+        valid_lens = long_valid
+        new_points = old_xyz.astype(np.float32)
         _,target_z = project(new_points,cameras[lens],pixel_ks[lens])
-        # Remove the old long-based surface using its original depth, rather than
-        # the changed close depth (otherwise a legitimate refinement leaves two layers).
         support_depth = np.where(valid_lens,long_target_z,np.inf)
-        if own_depth:
-            # Close owns valid interior pixels even when its refined surface
-            # differs from old long/mid depths; retain coarse points only in gaps.
-            support_depth = np.where(valid_lens,target_z_all,np.inf)
         # Close texture ownership does not depend on independent depth fitting.
         # A geometry fallback must not re-enable coarse long/mid disk leakage.
         remove = replacement_mask(points,cameras[lens],pixel_ks[lens],(mh,mw),
@@ -320,8 +302,10 @@ def build_cloud(depth, long_k, cameras, pixel_ks, images, return_stages=False, c
                              feather_fraction=FEATHER_FRACTION,exclusive=exclusive_close)
         label = Path(name).stem
         lens_stats = dict(points=len(new_points),sample_step=step,
-                          geometry_source="close DA3 aligned to long" if own_depth else "long depth",
-                          own_depth_pixels=own_used,exclusive_interior=exclusive_close,
+                          geometry_source="long depth",
+                          depth_guidance="close relative depth" if guided_close else "none",
+                          guidance_sampling=guide_stats,
+                          own_depth_pixels=0,exclusive_interior=exclusive_close,
                           nearest_depth_fallback_pixels=nearest_filled,
                           rejected_samples=int((~valid_lens).sum()),removed_coarse_points=removed)
         stats["lenses"][label] = lens_stats
@@ -517,20 +501,19 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
     render_hws = {name:fit_render_hw(image.shape[:2]) for name,image in images.items()}
     render_ks = np.stack([resize_intrinsics(k,images[name].shape[:2],render_hws[name])
                           for name,k in zip(images,pixel_ks)])
-    aligned_close = None
-    close_depth_stats = dict(status="not_provided")
+    close_guidance = None
+    close_depth_stats = dict(status="not_provided",geometry_source="long depth",scale_fitting=False)
     if close_prediction is not None:
-        from .close_depth import prepare_close_depth
-        aligned_close,close_depth_stats = prepare_close_depth(
-            close_prediction,images["close.jpg"].shape[:2],depth,long_k,
-            cameras,pixel_ks[-1],output_dir)
+        from .close_depth import prepare_close_guidance
+        close_guidance,close_depth_stats = prepare_close_guidance(
+            close_prediction,images["close.jpg"].shape[:2],output_dir)
     # Use original close colors; keep lighting fitting disabled.
     lighting_stats = dict(status="disabled",reference="long.jpg",target="close.jpg")
     (output_dir/"close_lighting_adjusted.png").unlink(missing_ok=True)
     with open(output_dir/"lighting_alignment.json","w",encoding="utf-8") as file:
         json.dump(lighting_stats,file,indent=2)
     baseline,baseline_rgb,points,colors,stats,stages = build_cloud(
-        depth,long_k,cameras,pixel_ks,images,return_stages=True,close_depth=aligned_close)
+        depth,long_k,cameras,pixel_ks,images,return_stages=True,close_guidance=close_guidance)
     mid_points,mid_colors = stages["mid"]
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
@@ -617,7 +600,7 @@ def run_depth_pointcloud(prediction, image_paths, output_dir, frame_count=81, re
                  point_size_mode="world_radius_projected_by_focal_over_depth",world_radius_scale=WORLD_RADIUS_SCALE,
                  point_radius_px_bounds=[MIN_PIXEL_RADIUS,MAX_PIXEL_RADIUS],
                  render_hw={name:list(render_hws[name]) for name in images},
-                 lighting_alignment=lighting_stats,close_depth_alignment=close_depth_stats,
+                 lighting_alignment=lighting_stats,close_depth_guidance=close_depth_stats,
                  video_end_zoom=VIDEO_END_ZOOM,
                  video_focus_close_uv=[images["close.jpg"].shape[1]/2,images["close.jpg"].shape[0]/2],
                  video_zoom_center_uv=[video_hw[1]/2,video_hw[0]/2],
