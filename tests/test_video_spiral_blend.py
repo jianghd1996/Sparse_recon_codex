@@ -147,6 +147,27 @@ class VideoSpiralBlendTest(unittest.TestCase):
             finally:
                 reader.close()
 
+    def test_zoom_coverage_gate_stages_and_geometric_overlap(self):
+        hw = (120,160)
+        hs = [np.eye(3),hzoom(hw,2),hzoom(hw,4)]
+        qs = [v.project_quad(h,hw) for h in hs]
+        gates = []
+        for progress in np.linspace(0,1,101):
+            opacity,coverage = v.zoom_layer_opacities(hs,[hw]*3,v.zoom_quad(qs,progress),progress)
+            gates.append(opacity)
+            self.assertTrue(all(0 <= x <= 1 for x in coverage))
+        gates = np.asarray(gates)
+        np.testing.assert_allclose(gates[0],[1,0,0])
+        np.testing.assert_allclose(gates[50],[1,1,0])
+        np.testing.assert_allclose(gates[-1],[1,1,1])
+        self.assertTrue((np.diff(gates,axis=0) >= -1e-6).all())
+        self.assertTrue(((gates[:,1]>0)&(gates[:,1]<1)).any())
+        self.assertTrue(((gates[:,2]>0)&(gates[:,2]<1)).any())
+        shifted = hs[2].copy();shifted[0,2] += 1000
+        opacity,coverage = v.zoom_layer_opacities([hs[0],hs[1],shifted],[hw]*3,qs[2],1.)
+        self.assertEqual(opacity[2],0.)
+        self.assertEqual(coverage[2],0.)
+
     def test_two_real_output_segments_reverse_zoom_but_not_video_playback(self):
         hw = (32,40)
         count = 5
@@ -173,6 +194,11 @@ class VideoSpiralBlendTest(unittest.TestCase):
             self.assertEqual(timeline[count-1]['zoom_progress'],1.)
             self.assertEqual(timeline[count]['zoom_progress'],1.)
             self.assertEqual(timeline[-1]['zoom_progress'],0.)
+            np.testing.assert_allclose(timeline[0]['layer_opacities'],[1,0,0])
+            np.testing.assert_allclose(timeline[count//2]['layer_opacities'],[1,1,0])
+            np.testing.assert_allclose(timeline[count-1]['layer_opacities'],[1,1,1])
+            np.testing.assert_allclose(timeline[count]['layer_opacities'],[1,1,1])
+            np.testing.assert_allclose(timeline[-1]['layer_opacities'],[1,0,0])
             self.assertTrue((np.diff([row['unwrapped_phase'] for row in timeline]) >= 0).all())
             for name,expected_count in [('spiral_long_to_close.mp4',count),('spiral_close_to_long.mp4',count),('spiral_roundtrip.mp4',count*2)]:
                 self.assertEqual(len(read_video(output/name)),expected_count)

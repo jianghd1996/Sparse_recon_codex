@@ -38,7 +38,7 @@ class TensorFrameBlender(FrameBlender):
         h,w = hw
         return torch.stack([u*(2/max(w-1,1))-1,v*(2/max(h-1,1))-1],dim=-1)[None]
 
-    def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True):
+    def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True,layer_opacities=None):
         torch = self.torch
         f = torch.nn.functional
         h,w = out_hw
@@ -52,8 +52,10 @@ class TensorFrameBlender(FrameBlender):
             color = torch.zeros((1,3,h,w),device=self.device,dtype=torch.float32)
             weights = torch.zeros_like(color)
             for i,(image,source_to_long,mask) in enumerate(zip(images,homographies,self.masks)):
-                if source_to_long is None:
+                opacity = 1. if layer_opacities is None else layer_opacities[i]
+                if source_to_long is None or opacity <= 0:
                     continue
+                mask = mask*opacity if opacity < 1. else mask
                 matrix = target@source_to_long
                 inverse = np.linalg.inv(matrix)
                 inv = torch.as_tensor(inverse,device=self.device,dtype=torch.float32)

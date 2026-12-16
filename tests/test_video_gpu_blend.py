@@ -60,6 +60,19 @@ class TensorVideoBlendTest(unittest.TestCase):
             self.assertEqual(aw[0,0,0],1.)
         torch.testing.assert_close(blender.masks[-1],initial)
 
+    def test_zoom_layer_opacity_premultiplies_color_and_alpha(self):
+        hw,_,hs = self.scene()
+        images = [np.full((*hw,3),color,np.uint8) for color in [[255,0,0],[0,255,0],[0,0,255]]]
+        quad = v.project_quad(hs[-1],hw)
+        for opacities in [[1.,0.,0.],[1.,1.,0.],[1.,.5,.5],[1.,1.,1.]]:
+            rgb,w,_ = v.FrameBlender([hw]*3).render(images,hs,quad,hw,layer_opacities=opacities)
+            actual,aw,c = g.TensorFrameBlender([hw]*3,device='cpu').render(images,hs,quad,hw,layer_opacities=opacities)
+            np.testing.assert_allclose(aw,w,atol=.02)
+            self.assertLess(abs(rgb.astype(float)-actual).mean(),1.)
+            self.assertEqual(c,1.)
+            mid,close = opacities[1:]
+            np.testing.assert_allclose(aw[hw[0]//2,hw[1]//2],[(1-mid)*(1-close),mid*(1-close),close],atol=1e-5)
+
     def test_tensor_identity_close_keeps_native_checkerboard(self):
         hw,images,hs = self.scene()
         y,x = np.indices(hw)

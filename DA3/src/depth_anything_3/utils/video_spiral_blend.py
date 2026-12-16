@@ -52,6 +52,40 @@ def zoom_quad(quads, progress):
     return interpolate_quad(quads[1],quads[2],(u-.5)*2)
 
 
+def zoom_layer_opacities(homographies,image_hws,quad,progress,start=.5,full=.9):
+    """Introduce each detail when its projected FOV covers the zoomed viewport.
+
+    Coverage uses the full stabilized footprint, before edge trimming. A short
+    stage envelope guarantees a pure long start and no close before mid zoom.
+    The spatial feather still determines per-pixel ownership within that layer.
+    """
+    if not 0 <= start < full <= 1:
+        raise ValueError('Zoom blend coverage thresholds must satisfy 0 <= start < full <= 1')
+    viewport = np.asarray(quad,dtype=np.float32)
+    area = float(cv2.contourArea(viewport))
+    if area <= 0 or not np.isfinite(area):
+        raise ValueError('Invalid zoom viewport')
+    def smoothstep(x):
+        t = float(np.clip(x,0,1))
+        return t*t*(3-2*t)
+    opacities,coverages = [1.],[1.]
+    for lens in [1,2]:
+        h = homographies[lens]
+        if h is None:
+            opacities.append(0.);coverages.append(0.)
+            continue
+        footprint = project_quad(h,image_hws[lens]).astype(np.float32)
+        overlap,_ = cv2.intersectConvexConvex(viewport,footprint,handleNested=True)
+        coverage = float(np.clip(overlap/area,0,1))
+        # First quarter of each half-zoom eases the layer in, even when two
+        # source focal lengths are almost identical. The coverage gate normally
+        # dominates for the large focal-length differences of interest here.
+        stage = 2*progress-(lens-1)
+        gate = smoothstep((coverage-start)/(full-start))*smoothstep(stage/.25)
+        opacities.append(gate);coverages.append(coverage)
+    return opacities,coverages
+
+
 def footprint_summary(matrix,previous,source_hw):
     """Diagnostic coordinates are native long pixels, not resized match pixels."""
     if matrix is None:
@@ -84,6 +118,8 @@ def format_match_summary(row):
         detail = (f"{name}={status} n={pair.get('inliers','-')}/{pair.get('matches','-')} "
                   f"err={number(pair.get('median_error_px'))} "
                   f"step={number(raw.get('max_corner_step_long_px'))}->{number(stable.get('max_corner_step_long_px'))}")
+        if row.get('layer_opacities') is not None:
+            detail += f" a={row['layer_opacities'][NAMES.index(name)]:.2f}"
         if pair.get('errors'):
             reason = ' '.join(str(pair['errors'][-1]).split())
             detail += ' reason='+reason[:80]
@@ -308,14 +344,16 @@ class FrameBlender:
             self.masks.append(mask)
         self.border_trim = border_trim
 
-    def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True):
+    def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True,layer_opacities=None):
         h,w = out_hw
         target = cv2.getPerspectiveTransform(quad.astype(np.float32),corners(out_hw).astype(np.float32))
         color = np.zeros((h,w,3),np.float32)
         weights = np.zeros((h,w,3),np.float32)
         for i,(image,source_to_long,mask) in enumerate(zip(images,homographies,self.masks)):
-            if source_to_long is None:
+            opacity = 1. if layer_opacities is None else layer_opacities[i]
+            if source_to_long is None or opacity <= 0:
                 continue
+            mask = mask*opacity if opacity < 1. else mask
             matrix = target@source_to_long
             native_matrix = matrix.copy()
             mip_scale = 1.
@@ -354,7 +392,8 @@ def run_spiral_case(case_dir, settings=None):
                match_interval=1,match_max_side=960,max_hold_frames=1,
                local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
                flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu",
-               enable_zoom=True,detail_border_trim=0.,border_trim_transition_frames=8,
+               enable_zoom=True,zoom_adaptive_blend=True,zoom_blend_start_coverage=.5,
+               zoom_blend_full_coverage=.9,detail_border_trim=0.,border_trim_transition_frames=8,
                alignment_smoothing=1.5,alignment_max_step=.025,
                alignment_outlier_threshold=.08,alignment_max_gap=3,
                local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False,
@@ -397,7 +436,11 @@ def run_spiral_case(case_dir, settings=None):
             raise ValueError('Invalid border trim or transition length')
         report['blend_device'] = str(cfg['blend_device'])
         report['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
-        report['detail_alpha_policy'] = 'geometric_coverage_and_feather_only'
+        adaptive_zoom = cfg['enable_zoom'] and cfg['zoom_adaptive_blend']
+        if adaptive_zoom and not 0 <= cfg['zoom_blend_start_coverage'] < cfg['zoom_blend_full_coverage'] <= 1:
+            raise ValueError('Invalid zoom blend coverage thresholds')
+        report['detail_alpha_policy'] = ('viewport_coverage_gate_times_spatial_feather' if adaptive_zoom
+                                         else 'geometric_coverage_and_feather_only')
         report['local_confidence_policy'] = 'residual_displacement_only; same-lens global fallback'
         report['matching_backend'] = 'opencv_cpu'
         report['flow_backend'] = 'opencv_cpu' if cfg['local_alignment'] else 'disabled'
@@ -487,6 +530,10 @@ def run_spiral_case(case_dir, settings=None):
                 t = .5-.5*np.cos(np.pi*phase)
                 progress = (t if segment == 0 else 1-t) if cfg['enable_zoom'] else 0.
                 quad = zoom_quad(quads,progress) if cfg['enable_zoom'] else corners(readers[0].hw)
+                layer_opacities,viewport_coverages = None,None
+                if adaptive_zoom:
+                    layer_opacities,viewport_coverages = zoom_layer_opacities(homographies,[r.hw for r in readers],
+                        quad,progress,cfg['zoom_blend_start_coverage'],cfg['zoom_blend_full_coverage'])
                 residuals,local_stats = [None,None,None],{}
                 if refiner is not None:
                     local_started = time.perf_counter()
@@ -508,20 +555,22 @@ def run_spiral_case(case_dir, settings=None):
                     local_seconds += time.perf_counter()-local_started
                 composition_started = time.perf_counter()
                 # Move the feathered boundary gradually after the trusted first frame.
-                trim = border_trim_at_frame(j,cfg['detail_border_trim'],cfg['border_trim_transition_frames'])
+                trim_frame = segment*count+j if adaptive_zoom else j
+                trim = border_trim_at_frame(trim_frame,cfg['detail_border_trim'],cfg['border_trim_transition_frames'])
                 blender.set_border_trim(trim)
                 rgb,weights,coverage = blender.render(images,homographies,quad,hw,residuals,
-                    download_weights=(j in {0,count//2,count-1}))
+                    download_weights=(j in {0,count//2,count-1}),layer_opacities=layer_opacities)
                 composition_seconds += time.perf_counter()-composition_started
                 timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
                     unwrapped_phase=segment+phase,zoom_progress=progress,
                     source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
                     local_alignment=local_stats,temporal_alignment=records[j]['temporal_alignment'],
-                    detail_border_trim=trim))
+                    detail_border_trim=trim,layer_opacities=layer_opacities,viewport_coverages=viewport_coverages))
                 # One structured line per rendered frame, flushed for live debugging.
                 row = records[j]
                 diagnostic = dict(case=case.name,frame=segment*count+j,segment=segment,
                     phase=phase,source_frames=[r.index for r in readers],coverage=coverage,detail_border_trim=trim,
+                    zoom_progress=progress,layer_opacities=layer_opacities,viewport_coverages=viewport_coverages,
                     mid=dict(pair=row['mid'],**row['footprints']['mid'],
                              temporal=row['temporal_alignment'].get('1'),local=local_stats.get('mid')),
                     close=dict(route='direct' if row['close_direct'] is not None else 'via_mid',

@@ -1,4 +1,4 @@
-"""Match and replace mid/close regions on the original long video; zoom optional."""
+"""Phase-aligned lens video zoom with coverage-adaptive detail blending."""
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,10 @@ from depth_anything_3.utils.video_spiral_blend import run_spiral_case
 
 if __name__ == '__main__':
     json_str = '''{
-        "enable_zoom":false,
+        "enable_zoom":true,
+        "zoom_adaptive_blend":true,
+        "zoom_blend_start_coverage":0.5,
+        "zoom_blend_full_coverage":0.9,
         "print_frame_matches":true,
         "detail_border_trim":0.08,
         "border_trim_transition_frames":8,

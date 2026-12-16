@@ -1,6 +1,36 @@
-# Current test: fixed long-video view
+# Current test: viewport-adaptive spiral lens blending
 
-The batch entry now defaults to `"enable_zoom": false` and
+The batch entry defaults to `enable_zoom=true`, `zoom_adaptive_blend=true`,
+`zoom_blend_start_coverage=0.5`, and `zoom_blend_full_coverage=0.9`.
+It plays one forward orbit while zooming long -> mid -> close, then another
+forward orbit while zooming close -> mid -> long. Outputs are the previous
+`spiral_long_to_close.mp4`, `spiral_close_to_long.mp4`, and `spiral_roundtrip.mp4`.
+
+For each lens, compute the intersection of its full stabilized projected footprint
+with the current zoom viewport, divided by the viewport area (in long coordinates).
+Below 50% overlap its contribution is zero, from 50% to 90% it increases via
+smoothstep, and at 90% it reaches full layer opacity, subject to a short ease-in
+at the start of its zoom stage. Mid begins in the first half of zoom; close
+cannot enter before the mid waypoint. The same rule reverses naturally on zoom-out.
+Layer alpha multiplies the spatial feather/trim mask before premultiplication,
+so uncovered detail boundaries still reveal wider lenses and long is always the
+base layer. Both CPU and GPU use this logic. At the join between the two segments
+trim does not reset; the initial eight-frame trim ramp runs only once.
+
+The console `a=` field reports each lens's global opacity (0..1). The timeline
+and per-frame JSONL store `layer_opacities` and `viewport_coverages`. This is a
+**rendering gate**, not an increase in available matching features: the existing
+per-phase SIFT, close-to-mid similarity, smoothing and residual flow are retained.
+Large misalignment can still be visible near a focal transition. A missing
+transform disables that lens as before. Set `zoom_adaptive_blend=false` to compare
+with the previous always-on spiral blend, or `enable_zoom=false` to compare with
+fixed-long replacement. GPU 6 remains the default for composition.
+
+---
+
+# Optional test: fixed long-video view
+
+Set `"enable_zoom": false` to test fixed-long replacement with
 `"detail_border_trim": 0.08`. It plays the long video once at its original field
 of view, spatially matches each phase's mid/close videos, and replaces their
 corresponding regions (long -> mid -> close). No virtual zoom/crop is applied.
@@ -23,7 +53,7 @@ which source pixels enter composition. Close opacity priority remains unchanged
 inside its retained region. Trimmed areas reveal mid/long underneath.
 
 GPU 6 remains the batch default for compositing; matching and flow remain CPU.
-Set `"enable_zoom": true` to restore the two-leg spiral zoom described below.
+The entry now defaults to the two-leg coverage-adaptive spiral zoom described below.
 Settings/report/timeline files use the same output directory as before and are
 overwritten; previously generated spiral videos are left intact for comparison.
 
