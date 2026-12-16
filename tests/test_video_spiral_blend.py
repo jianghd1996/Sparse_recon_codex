@@ -56,6 +56,30 @@ class VideoSpiralBlendTest(unittest.TestCase):
         self.assertTrue((np.diff(sizes) < 0).all())
         self.assertTrue(all(cv2.isContourConvex(v.zoom_quad(quads,t).astype(np.float32)) for t in np.linspace(0,1,21)))
 
+    def test_camera_velocity_goes_to_zero_at_mid_waypoint(self):
+        hw = (120,160)
+        quads = [v.project_quad(hzoom(hw,factor),hw) for factor in [1,2,5]]
+        eps = 1e-4
+        mid = v.zoom_quad(quads,.5)
+        for t in [.5-eps,.5+eps]:
+            speed = np.linalg.norm(v.zoom_quad(quads,t)-mid)/eps
+            self.assertLess(speed,.01)
+
+    def test_alpha_change_bound_and_close_reference_uses_current_mid_composite(self):
+        hw = (32,40)
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for name,color in zip(v.NAMES,[[220,0,0],[0,220,0],[0,0,220]]):
+                write_video(case/f'{name}.mp4',[np.full((*hw,3),color,np.uint8)]*9)
+            with patch.object(v.PairAligner,'update',return_value=(hzoom(hw,2),dict(method='test'))):
+                v.run_spiral_case(case,dict(frames_per_segment=9,zoom_alpha_max_step=.1,flow_max_side=32))
+            rows = json.loads((case/'spiral_blending/timeline.json').read_text())
+            alphas = np.array([r['layer_opacities'] for r in rows])
+            self.assertLessEqual(np.abs(np.diff(alphas,axis=0)).max(),.100001)
+            self.assertTrue((alphas[:,1]>0).any())
+            self.assertEqual(rows[4]['local_alignment']['close']['reference'],'rendered_long_mid_composite')
+            self.assertEqual(rows[4]['local_alignment']['mid']['reference'],'long')
+
     def test_frame_blend_keeps_close_checkerboard_sharp_and_has_normalized_weights(self):
         hw = (64,80)
         y,x = np.indices(hw)
@@ -181,7 +205,7 @@ class VideoSpiralBlendTest(unittest.TestCase):
                     frames.append(frame)
                 write_video(case/f'{name}.mp4',frames)
             with patch.object(v.PairAligner,'update',return_value=(hzoom(hw,2),dict(method='test',inliers=100))):
-                report = v.run_spiral_case(case,dict(frames_per_segment=count))
+                report = v.run_spiral_case(case,dict(frames_per_segment=count,zoom_alpha_max_step=1.))
             self.assertEqual(report['status'],'ok')
             self.assertEqual(report['frames_per_segment'],count)
             output = case/'spiral_blending'

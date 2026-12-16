@@ -1,3 +1,39 @@
+# Updated transition and alignment experiment
+
+The current batch entry uses quintic easing for each long->mid and mid->close
+camera interval: velocity and acceleration approach zero at the mid waypoint,
+avoiding the speed/direction discontinuity of the previous piecewise interpolation.
+The source-video phase still advances normally; only virtual zoom is eased.
+
+Coverage blending now starts at 20% and reaches full target opacity at 95%,
+increasing the crossfade window. `zoom_alpha_max_step=0.04` additionally limits
+each layer opacity change per output frame, including across the two segments.
+Very short segments may not reach full opacity; this avoids forcing an endpoint
+jump. Geometry loss can still disable a layer immediately.
+
+The batch reduces spatial-warp smoothing sigma to 1.0 for both lenses and disables
+the previous footprint-speed cap (`alignment_max_step=0.0`). That cap was repeatedly
+saturating on close and can accumulate registration lag. Local residual EMA alpha
+is 0.65 and its step cap is 4 work pixels, allowing current-frame correction to
+follow rather than keeping stale offsets. Outlier rejection/interpolation remain.
+These are new experimental defaults; faster response can allow more match jitter.
+
+With `close_refine_composite=true`, local close registration uses a low-resolution
+render of the current long+mid composition in close's coordinate frame, including
+mid's residual correction and current alpha. It excludes close itself to avoid
+feedback. Mid still registers against long. This extra render costs processing
+and a GPU-to-CPU copy for optical flow. Global close SIFT remains close-to-mid
+similarity. Console `adj=` is the maximum corner adjustment between the estimated
+and rendered global warp, in native long pixels. Large values indicate that low
+raw SIFT reprojection error may not describe the rendered placement.
+
+These changes do not guarantee correspondence for independently generated videos
+with different geometry/occlusion/content; zoom itself adds no matching evidence.
+Use the alignment overlap previews and JSONL to inspect residual disagreement.
+Earlier sections below describe previous defaults for comparison.
+
+---
+
 # Current test: viewport-adaptive spiral lens blending
 
 The batch entry defaults to `enable_zoom=true`, `zoom_adaptive_blend=true`,

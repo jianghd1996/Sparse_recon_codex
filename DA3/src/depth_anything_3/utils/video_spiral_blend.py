@@ -47,9 +47,11 @@ def interpolate_quad(a,b,t):
 
 def zoom_quad(quads, progress):
     u = float(np.clip(progress,0,1))
-    if u <= .5:
-        return interpolate_quad(quads[0],quads[1],u*2)
-    return interpolate_quad(quads[1],quads[2],(u-.5)*2)
+    segment = 0 if u <= .5 else 1
+    t = u*2-segment
+    # Zero first and second derivatives at long/mid/close waypoints.
+    eased = t*t*t*(10+t*(-15+6*t))
+    return interpolate_quad(quads[segment],quads[segment+1],eased)
 
 
 def zoom_layer_opacities(homographies,image_hws,quad,progress,start=.5,full=.9):
@@ -120,6 +122,9 @@ def format_match_summary(row):
                   f"step={number(raw.get('max_corner_step_long_px'))}->{number(stable.get('max_corner_step_long_px'))}")
         if row.get('layer_opacities') is not None:
             detail += f" a={row['layer_opacities'][NAMES.index(name)]:.2f}"
+        adjustment = (lens.get('temporal') or {}).get('adjustment_long_px')
+        if adjustment is not None:
+            detail += f' adj={adjustment:.1f}'
         if pair.get('errors'):
             reason = ' '.join(str(pair['errors'][-1]).split())
             detail += ' reason='+reason[:80]
@@ -392,12 +397,13 @@ def run_spiral_case(case_dir, settings=None):
                match_interval=1,match_max_side=960,max_hold_frames=1,
                local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
                flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu",
-               enable_zoom=True,zoom_adaptive_blend=True,zoom_blend_start_coverage=.5,
-               zoom_blend_full_coverage=.9,detail_border_trim=0.,border_trim_transition_frames=8,
+               enable_zoom=True,zoom_adaptive_blend=True,zoom_blend_start_coverage=.2,
+               zoom_blend_full_coverage=.95,zoom_alpha_max_step=.04,detail_border_trim=0.,border_trim_transition_frames=8,
                alignment_smoothing=1.5,alignment_max_step=.025,
                alignment_outlier_threshold=.08,alignment_max_gap=3,
                local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False,
-               close_alignment_model="similarity",mid_alignment_smoothing=2.5,mid_local_temporal_alpha=.2)
+               close_alignment_model="similarity",mid_alignment_smoothing=1.,mid_local_temporal_alpha=.65,
+               close_refine_composite=True)
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -519,6 +525,9 @@ def run_spiral_case(case_dir, settings=None):
         frame_log = (output/'match_frames.jsonl').open('w',encoding='utf-8')
         refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
         local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
+        previous_opacities = None
+        if not 0 < cfg['zoom_alpha_max_step'] <= 1:
+            raise ValueError('zoom_alpha_max_step must be between zero and one')
         for segment in range(segments):
             residual_filters = [TemporalResidualFilter(
                 cfg['mid_local_temporal_alpha'] if lens == 1 else cfg['local_temporal_alpha'],
@@ -534,6 +543,16 @@ def run_spiral_case(case_dir, settings=None):
                 if adaptive_zoom:
                     layer_opacities,viewport_coverages = zoom_layer_opacities(homographies,[r.hw for r in readers],
                         quad,progress,cfg['zoom_blend_start_coverage'],cfg['zoom_blend_full_coverage'])
+                if layer_opacities is not None:
+                    if previous_opacities is not None:
+                        limit = cfg['zoom_alpha_max_step']
+                        layer_opacities = np.clip(layer_opacities,previous_opacities-limit,previous_opacities+limit).tolist()
+                    # Unavailable geometry cannot be rendered; record actual contribution.
+                    layer_opacities = [a if homographies[i] is not None else 0. for i,a in enumerate(layer_opacities)]
+                    previous_opacities = np.asarray(layer_opacities)
+                trim_frame = segment*count+j if adaptive_zoom else j
+                trim = border_trim_at_frame(trim_frame,cfg['detail_border_trim'],cfg['border_trim_transition_frames'])
+                blender.set_border_trim(trim)
                 residuals,local_stats = [None,None,None],{}
                 if refiner is not None:
                     local_started = time.perf_counter()
@@ -541,7 +560,24 @@ def run_spiral_case(case_dir, settings=None):
                         if homographies[lens] is None:
                             residual_filters[lens].reset()
                             continue
-                        correction,quality,diagnostic = refiner.compute(images[0],images[lens],homographies[lens])
+                        if lens == 2 and cfg['close_refine_composite']:
+                            # Register against the pixels actually below close, including
+                            # mid's own residual warp and current opacity. No close feedback.
+                            ch,cw = readers[lens].hw
+                            ratio = min(1.,cfg['flow_max_side']/max(ch,cw))
+                            ref_hw = (max(16,round(ch*ratio)),max(16,round(cw*ratio)))
+                            ref_quad = project_quad(homographies[lens],readers[lens].hw)
+                            lower_alpha = [1.,1. if layer_opacities is None else layer_opacities[1],0.]
+                            reference,_,_ = blender.render(images,homographies,ref_quad,ref_hw,residuals,
+                                download_weights=False,layer_opacities=lower_alpha)
+                            detail_to_reference = cv2.getPerspectiveTransform(ref_quad.astype(np.float32),
+                                corners(ref_hw).astype(np.float32))@homographies[lens]
+                            correction,quality,diagnostic = refiner.compute(reference,images[lens],detail_to_reference)
+                            quality['reference'] = 'rendered_long_mid_composite'
+                        else:
+                            correction,quality,diagnostic = refiner.compute(images[0],images[lens],homographies[lens])
+                            quality['reference'] = 'long'
+
                         correction = residual_filters[lens].update(correction)
                         quality['temporal_alpha'] = residual_filters[lens].alpha
                         quality['temporal_max_step_work_px'] = cfg['local_temporal_max_step']
@@ -555,9 +591,6 @@ def run_spiral_case(case_dir, settings=None):
                     local_seconds += time.perf_counter()-local_started
                 composition_started = time.perf_counter()
                 # Move the feathered boundary gradually after the trusted first frame.
-                trim_frame = segment*count+j if adaptive_zoom else j
-                trim = border_trim_at_frame(trim_frame,cfg['detail_border_trim'],cfg['border_trim_transition_frames'])
-                blender.set_border_trim(trim)
                 rgb,weights,coverage = blender.render(images,homographies,quad,hw,residuals,
                     download_weights=(j in {0,count//2,count-1}),layer_opacities=layer_opacities)
                 composition_seconds += time.perf_counter()-composition_started

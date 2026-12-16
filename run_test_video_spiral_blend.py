@@ -15,8 +15,9 @@ if __name__ == '__main__':
     json_str = '''{
         "enable_zoom":true,
         "zoom_adaptive_blend":true,
-        "zoom_blend_start_coverage":0.5,
-        "zoom_blend_full_coverage":0.9,
+        "zoom_blend_start_coverage":0.2,
+        "zoom_blend_full_coverage":0.95,
+        "zoom_alpha_max_step":0.04,
         "print_frame_matches":true,
         "detail_border_trim":0.08,
         "border_trim_transition_frames":8,
@@ -32,14 +33,15 @@ if __name__ == '__main__':
         "flow_fb_threshold":1.5,
         "flow_max_shift":24.0,
         "trajectory_smoothing":2.0,
-        "alignment_smoothing":1.5,
-        "mid_alignment_smoothing":2.5,
-        "alignment_max_step":0.025,
+        "alignment_smoothing":1.0,
+        "mid_alignment_smoothing":1.0,
+        "alignment_max_step":0.0,
         "alignment_outlier_threshold":0.08,
         "alignment_max_gap":3,
-        "local_temporal_alpha":0.35,
-        "mid_local_temporal_alpha":0.2,
-        "local_temporal_max_step":1.5,
+        "local_temporal_alpha":0.65,
+        "mid_local_temporal_alpha":0.65,
+        "local_temporal_max_step":4.0,
+        "close_refine_composite":true,
         "blend_device":"cuda:0"
     }'''
     settings = json.loads(json_str)
