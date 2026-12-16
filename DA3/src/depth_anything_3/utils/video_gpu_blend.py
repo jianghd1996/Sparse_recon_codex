@@ -7,8 +7,8 @@ from .video_spiral_blend import FrameBlender,corners
 
 
 class TensorFrameBlender(FrameBlender):
-    def __init__(self,image_hws,feather=.08,device='cuda:0'):
-        super().__init__(image_hws,feather)
+    def __init__(self,image_hws,feather=.08,device='cuda:0',border_trim=0.):
+        super().__init__(image_hws,feather,border_trim)
         import torch
         self.torch = torch
         self.device = torch.device(device)

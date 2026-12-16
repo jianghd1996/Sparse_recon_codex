@@ -158,6 +158,51 @@ class VideoSpiralBlendTest(unittest.TestCase):
             self.assertTrue((output/'preview/in_000004_weights.png').is_file())
             self.assertTrue((output/'preview/out_000000.png').is_file())
 
+    def test_fixed_long_view_replaces_details_without_zoom_and_trims_later_borders(self):
+        hw = (64,80)
+        count = 3
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for channel,name in enumerate(v.NAMES):
+                frame = np.zeros((*hw,3),np.uint8)
+                frame[:,:,channel] = 220
+                if name == 'close':
+                    # Magenta generated border must not enter later composites.
+                    frame[:8] = (220,0,220)
+                write_video(case/f'{name}.mp4',[frame]*count)
+            with patch.object(v.PairAligner,'update',return_value=(hzoom(hw,2),dict(method='test'))):
+                report = v.run_spiral_case(case,dict(enable_zoom=False,detail_border_trim=.15,
+                    local_alignment=False,frames_per_segment=count))
+            self.assertEqual(report['total_frames'],count)
+            self.assertEqual(report['render_hw'],list(hw))
+            output = case/'spiral_blending'
+            frames = read_video(output/'long_replaced.mp4')
+            self.assertEqual(len(frames),count)
+            for frame in frames:
+                self.assertGreater(int(frame[32,40,2]),200)  # close center
+                self.assertGreater(int(frame[2,2,0]),200)  # long background
+            timeline = json.loads((output/'timeline.json').read_text())
+            self.assertEqual([r['source_frames'][0] for r in timeline],[0,1,2])
+            self.assertEqual([r['detail_border_trim'] for r in timeline],[0.,.15,.15])
+            for row in timeline:
+                self.assertEqual(row['zoom_progress'],0.)
+                np.testing.assert_array_equal(row['target_quad_in_long'],v.corners(hw))
+            self.assertFalse((output/'spiral_roundtrip.mp4').exists())
+            self.assertTrue((output/'preview/long_000002_compare.png').is_file())
+
+    def test_trim_excludes_blurry_band_and_feathers_inside_valid_detail(self):
+        hw = (100,160)
+        blender = v.FrameBlender([hw]*3,border_trim=.1)
+        np.testing.assert_array_equal(blender.masks[0],1.)
+        for mask in blender.masks[1:]:
+            self.assertTrue((mask[:11] == 0).all())
+            self.assertTrue((mask[:,:17] == 0).all())
+            self.assertGreater(mask[50,80],.99)
+            self.assertGreater(mask[14,80],0.)
+            self.assertLess(mask[14,80],1.)
+        with self.assertRaises(ValueError):
+            v.FrameBlender([hw]*3,border_trim=.5)
+
     def test_full_video_pipeline_with_actual_feature_alignment(self):
         hw = (192,256)
         rng = np.random.default_rng(20)

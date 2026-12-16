@@ -1,3 +1,31 @@
+# Current test: fixed long-video view
+
+The batch entry now defaults to `"enable_zoom": false` and
+`"detail_border_trim": 0.08`. It plays the long video once at its original field
+of view, spatially matches each phase's mid/close videos, and replaces their
+corresponding regions (long -> mid -> close). No virtual zoom/crop is applied.
+Output: `<case>/spiral_blending/long_replaced.mp4`. Resolution follows long's
+aspect/native size, capped at 1080p without upscaling (odd sizes padded for MP4).
+First/middle/last previews include `long_*_compare.png`: input long on the left,
+replacement on the right. Source files remain untouched.
+
+Generated detail-video borders may be blurry. On frames after native frame zero,
+trim each side of mid/close by `detail_border_trim` times that axis's dimension,
+then feather **inside** the retained region. Frame zero uses the full detail
+footprint with the normal border feather. Long stays a full-canvas background;
+its blurry outer border cannot be recovered from narrower views. Trim is a fixed
+exclusion band, not an automatic blur detector; adjust it to the case (`0` disables).
+Matching/local-flow estimation still sees the original frames; trimming controls
+which source pixels enter composition. Close opacity priority remains unchanged
+inside its retained region. Trimmed areas reveal mid/long underneath.
+
+GPU 6 remains the batch default for compositing; matching and flow remain CPU.
+Set `"enable_zoom": true` to restore the two-leg spiral zoom described below.
+Settings/report/timeline files use the same output directory as before and are
+overwritten; previously generated spiral videos are left intact for comparison.
+
+---
+
 # Phase-aligned three-video spiral zoom blending
 
 Run:

@@ -1,4 +1,4 @@
-"""Phase-aligned long/mid/close videos -> forward-orbit zoom in, then zoom out."""
+"""Match and replace mid/close regions on the original long video; zoom optional."""
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,8 @@ from depth_anything_3.utils.video_spiral_blend import run_spiral_case
 
 if __name__ == '__main__':
     json_str = '''{
+        "enable_zoom":false,
+        "detail_border_trim":0.08,
         "fps":null,
         "frames_per_segment":null,
         "feather_fraction":0.08,

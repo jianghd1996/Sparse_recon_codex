@@ -39,6 +39,14 @@ class TensorVideoBlendTest(unittest.TestCase):
         np.testing.assert_allclose(aw,ew,atol=.02)
         self.assertAlmostEqual(ac,ec,places=5)
 
+    def test_trimmed_border_matches_cpu_and_keeps_long_base(self):
+        hw,images,hs = self.scene()
+        expected,ew,_ = v.FrameBlender([hw]*3,border_trim=.12).render(images,hs,v.corners(hw),hw)
+        actual,aw,_ = g.TensorFrameBlender([hw]*3,device='cpu',border_trim=.12).render(images,hs,v.corners(hw),hw)
+        self.assertLess(abs(expected.astype(float)-actual).mean(),1.)
+        np.testing.assert_allclose(aw,ew,atol=.02)
+        self.assertEqual(aw[0,0,0],1.)
+
     def test_tensor_identity_close_keeps_native_checkerboard(self):
         hw,images,hs = self.scene()
         y,x = np.indices(hw)

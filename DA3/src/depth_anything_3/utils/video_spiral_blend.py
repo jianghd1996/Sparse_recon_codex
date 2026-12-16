@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from .color_alignment import to_linear,to_srgb
-from .depth_pointcloud import fit_video_hw
+from .depth_pointcloud import fit_video_hw,fit_render_hw
 from .video_spatial_alignment import LocalRefiner,residual_remap,smooth_geometry,save_alignment_preview
 
 NAMES = ('long','mid','close')
@@ -211,17 +211,25 @@ class PairAligner:
 
 
 class FrameBlender:
-    def __init__(self,image_hws,feather=.08):
+    def __init__(self,image_hws,feather=.08,border_trim=0.):
         if not 0 < feather < .5:
             raise ValueError('Feather fraction must be between 0 and 0.5')
+        if not 0 <= border_trim < .5:
+            raise ValueError("Border trim must be between 0 and 0.5")
         self.masks = []
         for i,(h,w) in enumerate(image_hws):
             mask = np.ones((h,w),np.float32)
             if i:
                 y,x = np.indices((h,w),dtype=np.float32)
                 d = np.minimum.reduce([x,w-1-x,y,h-1-y])
+                if border_trim:
+                    # Trim each axis by its own dimension; feather inward only.
+                    d = np.minimum.reduce([x-border_trim*w,w-1-x-border_trim*w,
+                                           y-border_trim*h,h-1-y-border_trim*h])
                 t = np.clip(d/max(1,feather*min(h,w)),0,1)
                 mask = cv2.GaussianBlur(t*t*(3-2*t),(0,0),max(.5,.01*min(h,w)))
+                if border_trim:
+                    mask[d <= 0] = 0
                 mask[[0,-1],:] = 0;mask[:,[0,-1]] = 0
             self.masks.append(mask)
 
@@ -270,7 +278,8 @@ def run_spiral_case(case_dir, settings=None):
     cfg = dict(fps=None,frames_per_segment=None,feather_fraction=.08,
                match_interval=1,match_max_side=960,max_hold_frames=1,
                local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
-               flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu")
+               flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu",
+               enable_zoom=True,detail_border_trim=0.)
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -281,7 +290,8 @@ def run_spiral_case(case_dir, settings=None):
     readers,writers = [],[]
     records,timeline = [],[]
     report = dict(status='running',settings=cfg,phase_aligned=True,
-                  motion='source phase always increases; only zoom direction reverses')
+                  motion=('source phase always increases; only zoom direction reverses' if cfg['enable_zoom']
+                          else 'fixed long field of view; source videos play forward once'))
     started = time.perf_counter()
     try:
         readers = []
@@ -294,27 +304,31 @@ def run_spiral_case(case_dir, settings=None):
                  else int(cfg['frames_per_segment']))
         if count < 2:
             raise ValueError('Each output segment needs at least two frames')
-        hw = fit_video_hw([r.hw for r in readers])
+        hw = fit_video_hw([r.hw for r in readers]) if cfg['enable_zoom'] else fit_render_hw(readers[0].hw)
+        segments = 2 if cfg['enable_zoom'] else 1
         h,w = hw
-        if cfg['blend_device'] == 'cpu':
-            blender = FrameBlender([r.hw for r in readers],cfg['feather_fraction'])
-        else:
+        def make_blender(trim):
+            if cfg['blend_device'] == 'cpu':
+                return FrameBlender([r.hw for r in readers],cfg['feather_fraction'],trim)
             from .video_gpu_blend import TensorFrameBlender
-            blender = TensorFrameBlender([r.hw for r in readers],cfg['feather_fraction'],cfg['blend_device'])
+            return TensorFrameBlender([r.hw for r in readers],cfg['feather_fraction'],cfg['blend_device'],trim)
+        blender = make_blender(0.)
+        trimmed_blender = make_blender(cfg['detail_border_trim']) if cfg['detail_border_trim'] else blender
         report['blend_device'] = str(cfg['blend_device'])
         report['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
         report['detail_alpha_policy'] = 'geometric_coverage_and_feather_only'
         report['local_confidence_policy'] = 'residual_displacement_only; same-lens global fallback'
         report['matching_backend'] = 'opencv_cpu'
         report['flow_backend'] = 'opencv_cpu' if cfg['local_alignment'] else 'disabled'
-        output_paths = [output/'spiral_long_to_close.mp4',output/'spiral_close_to_long.mp4',output/'spiral_roundtrip.mp4']
+        output_paths = ([output/'spiral_long_to_close.mp4',output/'spiral_close_to_long.mp4',output/'spiral_roundtrip.mp4']
+                        if cfg['enable_zoom'] else [output/'long_replaced.mp4'])
         for path in output_paths:
             writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w+w%2,h+h%2))
             writers.append(writer)
             if not writer.isOpened():
                 raise RuntimeError(f'Cannot open output video {path}')
         aligners = [PairAligner(cfg['match_interval'],cfg['match_max_side'],cfg['max_hold_frames']) for _ in range(3)]
-        for pattern in ['in_*.png','out_*.png','align_*.png']:
+        for pattern in ['in_*.png','out_*.png','long_*.png','align_*.png']:
             for path in preview.glob(pattern):
                 path.unlink()
         geometry = []
@@ -363,14 +377,14 @@ def run_spiral_case(case_dir, settings=None):
         report['alignment_seconds'] = time.perf_counter()-alignment_started
         refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
         local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
-        for segment in range(2):
+        for segment in range(segments):
             for j in range(count):
                 phase = j/(count-1)
                 images = [r.at_phase(phase) for r in readers]
                 homographies,quads = geometry[j]
                 t = .5-.5*np.cos(np.pi*phase)
-                progress = t if segment == 0 else 1-t
-                quad = zoom_quad(quads,progress)
+                progress = (t if segment == 0 else 1-t) if cfg['enable_zoom'] else 0.
+                quad = zoom_quad(quads,progress) if cfg['enable_zoom'] else corners(readers[0].hw)
                 residuals,local_stats = [None,None,None],{}
                 if refiner is not None:
                     local_started = time.perf_counter()
@@ -384,26 +398,36 @@ def run_spiral_case(case_dir, settings=None):
                             save_alignment_preview(diagnostic,preview/f'align_{NAMES[lens]}_{j:06d}.png')
                     local_seconds += time.perf_counter()-local_started
                 composition_started = time.perf_counter()
-                rgb,weights,coverage = blender.render(images,homographies,quad,hw,residuals,
+                # Only native frame zero is trusted at the full detail borders.
+                # Normally phase-aligned videos all leave it on the second frame.
+                active_blender = blender if all(r.index == 0 for r in readers) else trimmed_blender
+                rgb,weights,coverage = active_blender.render(images,homographies,quad,hw,residuals,
                     download_weights=(j in {0,count//2,count-1}))
                 composition_seconds += time.perf_counter()-composition_started
                 timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
                     unwrapped_phase=segment+phase,zoom_progress=progress,
                     source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
-                    local_alignment=local_stats))
+                    local_alignment=local_stats,
+                    detail_border_trim=0. if active_blender is blender else cfg['detail_border_trim']))
                 if j in {0,count//2,count-1}:
-                    stem = f'{"in" if segment == 0 else "out"}_{j:06d}'
+                    prefix = ('in' if segment == 0 else 'out') if cfg['enable_zoom'] else 'long'
+                    stem = f'{prefix}_{j:06d}'
                     Image.fromarray(rgb).save(preview/f'{stem}.png')
+                    if not cfg['enable_zoom']:
+                        base = cv2.resize(images[0],(w,h),interpolation=cv2.INTER_AREA)
+                        Image.fromarray(np.concatenate([base,rgb],axis=1)).save(preview/f'{stem}_compare.png')
                     Image.fromarray(np.rint(weights*255).clip(0,255).astype(np.uint8)).save(preview/f'{stem}_weights.png')
                 encode_started = time.perf_counter()
                 bgr = cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
                 if h%2 or w%2:
                     bgr = cv2.copyMakeBorder(bgr,0,h%2,0,w%2,cv2.BORDER_CONSTANT)
-                writers[segment].write(bgr);writers[2].write(bgr)
+                writers[segment].write(bgr)
+                if cfg['enable_zoom']:
+                    writers[2].write(bgr)
                 encode_seconds += time.perf_counter()-encode_started
                 if j == 0 or (j+1)%20 == 0 or j == count-1:
-                    print(f'[Spiral blend] {case.name} {segment+1}/2 {j+1}/{count}; phase={phase:.3f}; zoom={progress:.3f}; coverage={coverage:.3f}',flush=True)
-        report.update(status='ok',fps=fps,frames_per_segment=count,total_frames=count*2,
+                    print(f'[Spiral blend] {case.name} {segment+1}/{segments} {j+1}/{count}; phase={phase:.3f}; zoom={progress:.3f}; coverage={coverage:.3f}',flush=True)
+        report.update(status='ok',fps=fps,frames_per_segment=count,total_frames=count*segments,
             render_hw=list(hw),input_videos={name:dict(frames=r.count,fps=r.fps,hw=list(r.hw)) for name,r in zip(NAMES,readers)},
             unavailable_mid_phases=sum(row['detail_to_long'][1] is None for row in records),
             unavailable_close_phases=sum(row['detail_to_long'][2] is None for row in records),
