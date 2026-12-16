@@ -119,5 +119,76 @@ class Contracts(unittest.TestCase):
             self.assertEqual(torch.count_nonzero(seen[0][:,:,1:-1]),0)
             self.assertEqual(seen[0].shape[2],frames)
 
+class RenderGridContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source=root/'VideoX-Fun/videox_fun/pipeline/pipeline_wan2_2_fun_control_mask.py'
+        tree=ast.parse(source.read_text())
+        prepare=next(n for n in tree.body if isinstance(n,ast.FunctionDef)
+                     and n.name=='prepare_control_coverage')
+        pipeline=next(n for n in tree.body if isinstance(n,ast.ClassDef)
+                      and n.name=='Wan2_2FunControlPipeline_infer')
+        class Parent:
+            def __call__(self,*args,**kwargs):
+                if getattr(self,'simulate_failure',False):
+                    raise RuntimeError("simulated downstream error")
+                return self.transformer._control_mask_video.clone(),kwargs
+        namespace={'torch':torch,'F':torch.nn.functional,
+                   'StandardWanVaeCodec':type('Codec',(),{}),'_ControlPipeline':Parent}
+        exec(compile(ast.Module(body=[prepare,pipeline],type_ignores=[]),
+                     'actual_mask_pipeline','exec'),namespace)
+        cls.prepare=staticmethod(namespace['prepare_control_coverage'])
+        cls.pipeline_class=namespace['Wan2_2FunControlPipeline_infer']
+
+    def inputs(self):
+        # DA3 render is smaller than the target endpoint video, as in service.
+        rgb=torch.rand(1,3,5,4,6)
+        coverage=torch.zeros(1,1,5,4,6,dtype=torch.uint8)
+        coverage[:,:,:,:2,3:]=255
+        video=torch.rand(1,3,5,8,12)
+        mask=torch.full((1,1,5,8,12),255.)
+        mask[:,:,:1]=mask[:,:,-1:]=0
+        return rgb,coverage,video,mask
+
+    def test_render_size_may_differ_from_endpoint_size(self):
+        rgb,coverage,video,mask=self.inputs()
+        pipe=self.pipeline_class()
+        pipe.transformer=SimpleNamespace()
+        aligned,kwargs=pipe(video=video,mask_video=mask,control_video=rgb,
+                            control_mask=coverage,height=8,width=12,num_frames=5)
+        expected=torch.nn.functional.interpolate(
+            coverage.transpose(1,2).reshape(5,1,4,6),size=(8,12),mode='nearest'
+        ).reshape(1,5,1,8,12).transpose(1,2)
+        torch.testing.assert_close(aligned,expected)
+        self.assertEqual(aligned.dtype,torch.uint8)
+        self.assertIs(kwargs['control_video'],rgb)
+        self.assertIsNone(pipe.transformer._control_mask_video)
+        self.assertIsNone(pipe.transformer._control_mask_cache)
+        latent=torch.zeros(1,48,2,2,3)
+        torch.testing.assert_close(module.pack_control_mask(aligned,latent),
+                                   module.pack_control_mask(expected,latent))
+        # Failed diffusion calls also release per-video mask state.
+        pipe.simulate_failure=True
+        with self.assertRaisesRegex(RuntimeError,'downstream'):
+            pipe(video=video,mask_video=mask,control_video=rgb,
+                 control_mask=coverage,height=8,width=12,num_frames=5)
+        self.assertIsNone(pipe.transformer._control_mask_video)
+
+    def test_actual_batch_frame_and_grid_mismatches_still_fail(self):
+        rgb,coverage,video,mask=self.inputs()
+        for bad in (
+            (video,mask,rgb[:,:,:4],coverage),
+            (video,mask,rgb,coverage[:,:,:,:,:5]),
+            (video,mask[:,:,:4],rgb,coverage),
+            (video.repeat(2,1,1,1,1),mask,rgb,coverage),
+        ):
+            with self.assertRaises(ValueError):
+                self.prepare(*bad,8,12,5)
+        with self.assertRaisesRegex(ValueError,'target size'):
+            self.prepare(video,mask,rgb,coverage,12,8,5)
+        # Matching resolution performs no additional mask allocation.
+        aligned=self.prepare(video,mask,rgb,coverage,8,12,5)
+        self.assertIs(self.prepare(video,mask,video,aligned,8,12,5),aligned)
+
 if __name__=='__main__':
     unittest.main()
