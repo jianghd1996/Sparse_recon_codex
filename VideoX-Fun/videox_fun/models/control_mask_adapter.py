@@ -16,8 +16,9 @@ def pack_control_mask(mask, latent):
         raise ValueError(f"Expected control mask [B,1,F,H,W], got {mask.shape}")
     if (mask.shape[2] - 1) % 4:
         raise ValueError("Control mask length must be 4n+1")
+    # Match training's condition dtype before temporal packing/interpolation.
     # Keep full-resolution masks on CPU; transfer only the small packed latent.
-    mask = mask.detach().to(device="cpu", dtype=torch.float32)
+    mask = mask.detach().to(device="cpu", dtype=latent.dtype)
     if not torch.isfinite(mask).all():
         raise ValueError("Control mask contains non-finite values")
     if mask.max() > 1:
@@ -126,4 +127,5 @@ def load_control_mask_checkpoint(pipeline, path, multiplier=1.0, lora_alpha=32):
             weight = layer.weight
             weight.copy_((weight.float() + multiplier * scale * delta.to(weight.device)).to(weight.dtype))
     return pipeline
+
 

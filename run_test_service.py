@@ -22,7 +22,8 @@ import time
         livephoto_model_offload: bool  是否将 LivePhoto T5 和 DiT 卸载到 CPU
         livephoto_vae_offload: bool    是否在单次生成内将 VAE 卸载到 CPU
     run_gen_video: bool             是否进行视频生成
-        video_lora_weight: float       CNN 参数原样加载，LoRA 默认权重 1.0
+        video_lora_weight: float       首尾帧实验 LoRA 权重，默认 1.0
+        video_guidance_scale: float    多图视频 CFG，默认 4.5，与训练 validation 一致；设 0 可对比旧设置
         video_lora_alpha: float        PEFT 权重缺省 alpha，训练配置为 32（rank=64）
         video_offload: bool            多图 Wan 推理启用 CPU offload，默认关闭
         video_vae_offload: bool        多图 VAE 搬到 CPU，video_offload 开启时强制卸载
@@ -51,6 +52,7 @@ if __name__ == "__main__":
                 "run_gen_video":true,
                     "view_num":81,
                     "gen_vid_infer_step":8,
+                    "video_guidance_scale":4.5,
                     "gen_vid_fps":30,
                     "video_offload":true,
                     "video_vae_offload":true,
@@ -90,3 +92,4 @@ if __name__ == "__main__":
             print(f"process {data_dir}")
             export_dir=os.path.join(data_dir,"export")
             recon(work_dir=data_dir, export_dir=export_dir, mode="scene")
+

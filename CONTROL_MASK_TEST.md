@@ -67,3 +67,28 @@ They check coverage packing/CFG, exact 148-channel layout, unchanged control
 and GT latents, disabled reference prefix, whole-video masked VAE inputs, and
 pure-LoRA alpha scaling. Full diffusion and CUDA rasterization require the
 target model weights and GPU server.
+
+## Match the training validation settings
+
+The Control worker now loads `VideoX-Fun/config/wan2.2/wan_control_mask_gt_endpoints.yaml`,
+copied from the endpoint-training config: FlowMatchEuler, shift=5,
+dynamic shifting disabled, native Wan VAE temporal/spatial ratios 4/16.
+
+The video-generation CFG default is 4.5, as in training `log_validation`.
+The previous service payload hardcoded 0.0, disabling classifier-free guidance.
+Use `"video_guidance_scale": 0.0` to compare the previous sampling setting.
+This change enables the second CFG prediction, with corresponding inference cost.
+
+`video_prompt_embed_path` optionally selects a case-specific cache containing
+`prompt` and `negative` tensors. Otherwise the shared `prompt.pt` is used.
+Training validation encodes each GT video's own caption, so a shared cache does
+not reproduce its text conditioning. CFG alignment alone does not eliminate that
+difference or prove the cause of a visual artifact.
+
+Coverage is converted to the condition activation dtype before packing and
+trilinear interpolation, as in the BF16 trainer. CPU regression checks compare
+the actual train/validation/inference condition-preparation code using a
+deterministic surrogate encoder; they do not validate full VAE/DiT weights.
+The native DiT/VAE source filenames and scheduler config are logged at startup
+because those native model modules are supplied by the runtime installation.
+

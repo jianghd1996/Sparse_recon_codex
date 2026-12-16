@@ -166,7 +166,7 @@ class SparseRecon:
                 "offload_vae": getattr(self.args, "video_vae_offload", True),
                 "video_batch_size": getattr(self.args, "video_batch_size", 1),
                 "class_name": "Wan_5b",
-                "config_path": os.path.join(cur_py_path, "VideoX-Fun/config/wan2.2/wan_civitai_5b.yaml"),
+                "config_path": os.path.join(cur_py_path, "VideoX-Fun/config/wan2.2/wan_control_mask_gt_endpoints.yaml"),
                 "model_name": os.path.join(cur_py_path, "Cloud_Models/Wan2.2-Fun-5B-Control/"),
                 "transformer_path": None,
                 "lora_path": os.path.join(cur_py_path, "Cloud_Models/lora_ckpts/control-mask-gt-endpoints.safetensors"),
@@ -365,14 +365,14 @@ class SparseRecon:
             "video_fps": self.args.gen_vid_fps,
             "num_inference_steps": self.args.gen_vid_infer_step,
             "index": gen_index,
-            "guidance_scale": 0.0,
+            "guidance_scale": getattr(self.args, "video_guidance_scale", 4.5),
             "img_size": self.img_size,
             "save_img_size": self.reconstruction_size,
             "input_video": input_video,
             "input_control_mask": input_control_mask,
             "save_img_ids": segment_index,
             "save_video": self.debug,
-            "prompt_embed_path": self.prompt_embed_path,
+            "prompt_embed_path": getattr(self.args, "video_prompt_embed_path", self.prompt_embed_path),
         }
 
         # Finish A's offload before B touches overlapping GPUs.
@@ -789,4 +789,5 @@ class SparseRecon:
             self.offload_B_future.result()
 
         return export_dir
+
 
