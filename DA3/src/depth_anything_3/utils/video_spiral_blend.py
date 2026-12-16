@@ -253,10 +253,10 @@ class FrameBlender:
                 warped = cv2.warpPerspective(rgb,matrix,(w,h),flags=cv2.INTER_LINEAR)
                 a = cv2.warpPerspective(alpha,matrix,(w,h),flags=cv2.INTER_LINEAR).clip(0,1)
             else:
-                mx,my,reliability = residual_remap(native_matrix,correction,out_hw)
+                mx,my,geometric_valid = residual_remap(native_matrix,correction,out_hw)
                 mx,my = mx/mip_scale,my/mip_scale
-                warped = cv2.remap(rgb,mx,my,cv2.INTER_LINEAR)*reliability[:,:,None]
-                a = cv2.remap(alpha,mx,my,cv2.INTER_LINEAR).clip(0,1)*reliability
+                warped = cv2.remap(rgb,mx,my,cv2.INTER_LINEAR)*geometric_valid[:,:,None]
+                a = cv2.remap(alpha,mx,my,cv2.INTER_LINEAR).clip(0,1)*geometric_valid
             color = warped+color*(1-a[:,:,None])
             weights *= 1-a[:,:,None]
             weights[:,:,i] += a
@@ -303,6 +303,8 @@ def run_spiral_case(case_dir, settings=None):
             blender = TensorFrameBlender([r.hw for r in readers],cfg['feather_fraction'],cfg['blend_device'])
         report['blend_device'] = str(cfg['blend_device'])
         report['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
+        report['detail_alpha_policy'] = 'geometric_coverage_and_feather_only'
+        report['local_confidence_policy'] = 'residual_displacement_only; same-lens global fallback'
         report['matching_backend'] = 'opencv_cpu'
         report['flow_backend'] = 'opencv_cpu' if cfg['local_alignment'] else 'disabled'
         output_paths = [output/'spiral_long_to_close.mp4',output/'spiral_close_to_long.mp4',output/'spiral_roundtrip.mp4']

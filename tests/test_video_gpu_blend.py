@@ -60,6 +60,19 @@ class TensorVideoBlendTest(unittest.TestCase):
         self.assertLess(abs(expected.astype(float)-actual).mean(),1.5)
         np.testing.assert_allclose(aw,ew,atol=.025)
 
+    def test_tensor_low_confidence_does_not_reveal_wider_lenses_in_close_core(self):
+        hw,_,hs = self.scene()
+        images = [np.full((*hw,3),color,np.uint8) for color in
+                  [[255,0,0],[0,255,0],[0,0,255]]]
+        blender = g.TensorFrameBlender([hw]*3,device='cpu')
+        quad = v.project_quad(hs[-1],hw)
+        for confidence in [0.,.1,.5,1.]:
+            correction = dict(flow=np.zeros((*hw,2),np.float32),
+                confidence=np.full(hw,confidence,np.float32),scale=np.eye(3))
+            rgb,weights,_ = blender.render(images,hs,quad,hw,[None,correction,correction])
+            np.testing.assert_array_equal(rgb[20:-20,20:-20],np.full((24,40,3),[0,0,255],np.uint8))
+            np.testing.assert_allclose(weights[20:-20,20:-20,2],1.,atol=1e-6)
+
     def test_weight_readback_can_be_skipped(self):
         hw,images,hs = self.scene()
         rgb,weights,coverage = g.TensorFrameBlender([hw]*3,device='cpu').render(images,hs,v.corners(hw),hw,download_weights=False)

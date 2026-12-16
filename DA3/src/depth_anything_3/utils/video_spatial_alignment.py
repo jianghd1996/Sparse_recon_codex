@@ -66,18 +66,23 @@ class LocalRefiner:
         forward = np.where((inside&(shift <= self.max_shift))[:,:,None],forward,0).astype(np.float32)
         correction = dict(flow=forward,confidence=confidence.astype(np.float32),scale=scale)
         stats = dict(method='dense_residual_flow',work_hw=list(g0.shape),
+            confidence_usage='residual_displacement_only',alpha_gating=False,
             reliable_fraction=float(good.mean()),
             median_shift_work_px=float(np.median(shift[good])) if good.any() else None,
             p95_shift_work_px=float(np.percentile(shift[good],95)) if good.any() else None,
             median_forward_backward_error=float(np.median(fb[inside])) if inside.any() else None)
         diagnostic = dict(reference=reference,target=target,
-            corrected=cv2.remap(target,x+forward[:,:,0],y+forward[:,:,1],cv2.INTER_LINEAR),
+            corrected=cv2.remap(target,x+forward[:,:,0]*confidence,y+forward[:,:,1]*confidence,cv2.INTER_LINEAR),
             confidence=confidence)
         return correction,stats,diagnostic
 
 
 def residual_remap(matrix,correction,out_hw):
-    """Output pixel -> global detail location -> local flow corrected detail pixel."""
+    """Gate residual displacement by confidence; retain the same detail layer.
+
+    Low confidence returns to its global-homography sample, not a wider lens.
+    The returned validity is geometric only and must not gate alpha by confidence.
+    """
     h,w = out_hw
     y,x = np.indices((h,w),dtype=np.float32)
     inverse = np.linalg.inv(matrix)
@@ -89,8 +94,8 @@ def residual_remap(matrix,correction,out_hw):
     sx,sy = correction['scale'][0,0],correction['scale'][1,1]
     wx,wy = (u*sx).astype(np.float32),(v*sy).astype(np.float32)
     flow = cv2.remap(correction['flow'],wx,wy,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)
-    reliability = cv2.remap(correction['confidence'],wx,wy,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)*valid
-    return (u+flow[:,:,0]/sx).astype(np.float32),(v+flow[:,:,1]/sy).astype(np.float32),reliability
+    confidence = cv2.remap(correction['confidence'],wx,wy,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT).clip(0,1)
+    return (u+flow[:,:,0]*confidence/sx).astype(np.float32),(v+flow[:,:,1]*confidence/sy).astype(np.float32),valid.astype(np.float32)
 
 
 def save_alignment_preview(diagnostic,path):

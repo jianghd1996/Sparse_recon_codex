@@ -64,8 +64,10 @@ class TensorFrameBlender(FrameBlender):
                     confidence = torch.as_tensor(correction['confidence'],device=self.device)[None,None]
                     flow_grid = self.normalized_grid(u*sx,v*sy,correction['confidence'].shape)
                     offset = f.grid_sample(flow,flow_grid,mode='bilinear',padding_mode='zeros',align_corners=True)
-                    reliability = reliability*f.grid_sample(confidence,flow_grid,mode='bilinear',padding_mode='zeros',align_corners=True).clamp(0,1)
-                    u,v = u+offset[0,0]/sx,v+offset[0,1]/sy
+                    flow_confidence = f.grid_sample(confidence,flow_grid,mode='bilinear',padding_mode='zeros',align_corners=True).clamp(0,1)
+                    # Preserve detail opacity: uncertainty only attenuates its
+                    # local displacement, returning to global alignment if zero.
+                    u,v = u+offset[0,0]*flow_confidence[0,0]/sx,v+offset[0,1]*flow_confidence[0,0]/sy
                 native = torch.from_numpy(np.ascontiguousarray(image)).to(self.device).permute(2,0,1)[None].float()/255
                 linear = torch.where(native <= .04045,native/12.92,((native+.055)/1.055).pow(2.4))
                 premultiplied = torch.cat([linear*mask,mask],dim=1)

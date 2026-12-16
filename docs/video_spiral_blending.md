@@ -56,7 +56,10 @@ legs share that endpoint, while source orbital phase keeps progressing.
 5. Correct local residual misalignment after the homography. Warp the wide frame
    into each detail view and estimate forward/backward DIS flow (Farneback if DIS
    is unavailable). Sample original detail pixels through the residual mapping.
-   Reject large or inconsistent flows and reduce detail alpha in unreliable areas.
+   Reject large/inconsistent residuals. Flow confidence controls only displacement:
+   low confidence returns to the **same detail frame's global-homography sample**,
+   rather than revealing mid/long. Detail opacity uses geometric coverage and its
+   feathered boundary only, so close's covered interior stays close-owned.
    This handles small local geometry/position fluctuations without changing phase.
 
 A mapping may be held for up to one failed phase; after that the corresponding
@@ -133,3 +136,16 @@ For comparisons, set `local_alignment=false` to disable local flow,
 `trajectory_smoothing=0` to disable framing smoothing, or `blend_device="cpu"` to
 select the original OpenCV renderer. The Python helper defaults to CPU for
 backward compatibility; the user-facing batch entry enables GPU 6 by default.
+
+## Close-region ownership
+
+Local-flow confidence is not a transparency mask. It attenuates the residual
+sampling offset; confidence zero uses the original global homography for that
+same lens. Thus confidence fluctuations cannot switch a valid close interior
+back to mid/long. The same rule is used by both OpenCV and GPU renderers. Only
+actual out-of-frame pixels, a missing global alignment, and the intended source
+border transition can reveal the wider layers. Flow diagnostic images show
+sampling-correction confidence, while `*_weights.png` shows actual lens weights.
+The report records these separately as `local_confidence_policy` and
+`detail_alpha_policy`. This corrects cross-lens flashing; it does not by itself
+eliminate all temporal variation in the estimated displacements.

@@ -66,6 +66,35 @@ class VideoSpatialAlignmentTest(unittest.TestCase):
         np.testing.assert_allclose(weights.sum(2),1.,atol=1e-6)
         self.assertEqual(coverage,1.)
 
+    def test_zero_flow_confidence_returns_global_detail_coordinates(self):
+        hw = (32,40)
+        correction = dict(flow=np.full((*hw,2),7.,np.float32),
+                          confidence=np.zeros(hw,np.float32),scale=np.eye(3))
+        mx,my,valid = a.residual_remap(np.eye(3),correction,hw)
+        y,x = np.indices(hw)
+        np.testing.assert_allclose(mx,x)
+        np.testing.assert_allclose(my,y)
+        self.assertTrue(valid.all())
+
+    def test_close_opacity_survives_low_confidence_and_keeps_original_feather(self):
+        hw = (64,80)
+        images = [np.full((*hw,3),color,np.uint8) for color in
+                  [[255,0,0],[0,255,0],[0,0,255]]]
+        hs = [np.eye(3),np.array([[.5,0,20],[0,.5,16],[0,0,1.]]),
+              np.array([[.25,0,30],[0,.25,24],[0,0,1.]])]
+        quad = v.project_quad(hs[-1],hw)
+        blender = v.FrameBlender([hw]*3)
+        baseline,bw,_ = blender.render(images,hs,quad,hw)
+        for confidence in [0.,.1,.5,1.]:
+            correction = dict(flow=np.zeros((*hw,2),np.float32),
+                confidence=np.full(hw,confidence,np.float32),scale=np.eye(3))
+            rgb,weights,_ = blender.render(images,hs,quad,hw,[None,correction,correction])
+            np.testing.assert_array_equal(rgb,baseline)
+            np.testing.assert_allclose(weights,bw,atol=1e-6)
+            np.testing.assert_array_equal(rgb[20:-20,20:-20],np.full((24,40,3),[0,0,255],np.uint8))
+            np.testing.assert_allclose(weights[20:-20,20:-20,2],1.,atol=1e-6)
+        self.assertGreater(((bw[:,:,2] > 0)&(bw[:,:,2] < 1)).sum(),0)
+
     def test_fresh_per_frame_matching_follows_drifting_lens_footprint(self):
         base = self.texture((192,256))
         aligner = v.PairAligner(match_interval=1,max_side=256)
