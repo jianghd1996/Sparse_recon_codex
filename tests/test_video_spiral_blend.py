@@ -1,0 +1,187 @@
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'DA3/src'))
+v = importlib.import_module('depth_anything_3.utils.video_spiral_blend')
+
+
+def hzoom(hw,factor):
+    h,w = hw
+    return np.array([[1/factor,0,(w-1)*(1-1/factor)/2],
+                     [0,1/factor,(h-1)*(1-1/factor)/2],[0,0,1.]])
+
+
+def write_video(path,frames,fps=12):
+    h,w = frames[0].shape[:2]
+    writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w,h))
+    if not writer.isOpened():
+        raise RuntimeError('Test MP4 writer unavailable')
+    try:
+        for rgb in frames:
+            writer.write(cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR))
+    finally:
+        writer.release()
+
+
+def read_video(path):
+    cap = cv2.VideoCapture(str(path))
+    frames = []
+    try:
+        while True:
+            ok,bgr = cap.read()
+            if not ok:
+                break
+            frames.append(cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB))
+    finally:
+        cap.release()
+    return frames
+
+
+class VideoSpiralBlendTest(unittest.TestCase):
+    def test_zoom_path_endpoints_and_mid_lens_are_exact(self):
+        hw = (64,80)
+        quads = [v.corners(hw),v.project_quad(hzoom(hw,2),hw),v.project_quad(hzoom(hw,4),hw)]
+        for progress,index in [(0,0),(.5,1),(1,2)]:
+            np.testing.assert_allclose(v.zoom_quad(quads,progress),quads[index],atol=1e-10)
+        sizes = [cv2.contourArea(v.zoom_quad(quads,t).astype(np.float32)) for t in np.linspace(0,1,21)]
+        self.assertTrue((np.diff(sizes) < 0).all())
+        self.assertTrue(all(cv2.isContourConvex(v.zoom_quad(quads,t).astype(np.float32)) for t in np.linspace(0,1,21)))
+
+    def test_frame_blend_keeps_close_checkerboard_sharp_and_has_normalized_weights(self):
+        hw = (64,80)
+        y,x = np.indices(hw)
+        checker = np.repeat((((x+y)%2)*255).astype(np.uint8)[:,:,None],3,axis=2)
+        images = [np.zeros((*hw,3),np.uint8),np.zeros((*hw,3),np.uint8),checker]
+        hs = [np.eye(3),hzoom(hw,2),hzoom(hw,4)]
+        rgb,weights,coverage = v.FrameBlender([hw]*3).render(images,hs,v.project_quad(hs[-1],hw),hw)
+        np.testing.assert_array_equal(rgb[12:-12,12:-12],checker[12:-12,12:-12])
+        np.testing.assert_allclose(weights.sum(2),1.,atol=1e-6)
+        self.assertEqual(coverage,1.)
+
+    def test_white_overlap_has_no_dark_feather_seam(self):
+        hw = (64,80)
+        images = [np.full((*hw,3),255,np.uint8)]*3
+        rgb,weights,_ = v.FrameBlender([hw]*3).render(images,[np.eye(3),hzoom(hw,2),hzoom(hw,4)],v.corners(hw),hw)
+        np.testing.assert_array_equal(rgb,255)
+        self.assertTrue(np.isfinite(weights).all())
+        self.assertGreater(((weights[:,:,2] > .01)&(weights[:,:,2] < .99)).sum(),0)
+
+    def test_real_sift_and_tracking_recover_detail_to_wide_mapping(self):
+        hw = (192,256)
+        rng = np.random.default_rng(43)
+        base = rng.integers(0,256,(*hw,3),dtype=np.uint8)
+        base = cv2.GaussianBlur(base,(3,3),.6)
+        for i in range(20):
+            cv2.putText(base,str(i),(int(rng.integers(0,220)),int(rng.integers(20,180))),
+                        cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+        expected = hzoom(hw,2)
+        detail = cv2.warpPerspective(base,np.linalg.inv(expected),(hw[1],hw[0]))
+        aligner = v.PairAligner(match_interval=8,max_side=256)
+        actual,stats = aligner.update(base,detail,0)
+        self.assertIsNotNone(actual,stats)
+        self.assertEqual(stats['method'],'sift')
+        np.testing.assert_allclose(v.project_quad(actual,hw),v.project_quad(expected,hw),atol=2.)
+        moved = cv2.warpAffine(base,np.array([[1.,0,1],[0,1.,0]]),(hw[1],hw[0]))
+        detail2 = cv2.warpPerspective(moved,np.linalg.inv(expected),(hw[1],hw[0]))
+        actual,stats = aligner.update(moved,detail2,1)
+        self.assertEqual(stats['method'],'tracked')
+        np.testing.assert_allclose(v.project_quad(actual,hw),v.project_quad(expected,hw),atol=2.)
+
+    def test_alignment_hold_is_bounded_and_never_invents_initial_mapping(self):
+        aligner = v.PairAligner(max_hold=2,max_side=64)
+        images = np.zeros((32,40,3),np.uint8)
+        with patch.object(aligner,'estimate',side_effect=ValueError('no texture')):
+            h,stats = aligner.update(images,images,0)
+            self.assertIsNone(h)
+        aligner.h = np.eye(3)
+        aligner.age = 0
+        with patch.object(aligner,'estimate',side_effect=ValueError('no texture')):
+            for i in [1,2]:
+                h,stats = aligner.update(images,images,i)
+                self.assertIsNotNone(h)
+                self.assertEqual(stats['method'],'held')
+            h,stats = aligner.update(images,images,3)
+            self.assertIsNone(h)
+            self.assertEqual(stats['method'],'unavailable')
+
+    def test_video_reader_phase_is_forward_and_can_restart_next_cycle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'test.mp4'
+            write_video(path,[np.full((32,40,3),i*50,np.uint8) for i in range(5)])
+            reader = v.VideoReader(path)
+            try:
+                for phase,index in [(0,0),(.25,1),(.5,2),(1,4),(0,0)]:
+                    image = reader.at_phase(phase)
+                    self.assertEqual(reader.index,index)
+                    self.assertLess(abs(float(image.mean())-index*50),5)
+            finally:
+                reader.close()
+
+    def test_two_real_output_segments_reverse_zoom_but_not_video_playback(self):
+        hw = (32,40)
+        count = 5
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for channel,name in enumerate(v.NAMES):
+                frames = []
+                for i in range(count):
+                    frame = np.zeros((*hw,3),np.uint8)
+                    frame[:,:,channel] = 100+round(80*np.sin(np.pi*i/(count-1)))
+                    frames.append(frame)
+                write_video(case/f'{name}.mp4',frames)
+            with patch.object(v.PairAligner,'update',return_value=(hzoom(hw,2),dict(method='test',inliers=100))):
+                report = v.run_spiral_case(case,dict(frames_per_segment=count))
+            self.assertEqual(report['status'],'ok')
+            self.assertEqual(report['frames_per_segment'],count)
+            output = case/'spiral_blending'
+            timeline = json.loads((output/'timeline.json').read_text())
+            for segment in [0,1]:
+                rows = timeline[segment*count:(segment+1)*count]
+                self.assertEqual([row['source_frames'][0] for row in rows],list(range(count)))
+                self.assertEqual([row['phase'] for row in rows],np.linspace(0,1,count).tolist())
+            self.assertEqual(timeline[0]['zoom_progress'],0.)
+            self.assertEqual(timeline[count-1]['zoom_progress'],1.)
+            self.assertEqual(timeline[count]['zoom_progress'],1.)
+            self.assertEqual(timeline[-1]['zoom_progress'],0.)
+            self.assertTrue((np.diff([row['unwrapped_phase'] for row in timeline]) >= 0).all())
+            for name,expected_count in [('spiral_long_to_close.mp4',count),('spiral_close_to_long.mp4',count),('spiral_roundtrip.mp4',count*2)]:
+                self.assertEqual(len(read_video(output/name)),expected_count)
+            self.assertTrue((output/'preview/in_000004_weights.png').is_file())
+            self.assertTrue((output/'preview/out_000000.png').is_file())
+
+    def test_full_video_pipeline_with_actual_feature_alignment(self):
+        hw = (192,256)
+        rng = np.random.default_rng(20)
+        base = cv2.GaussianBlur(rng.integers(0,256,(*hw,3),dtype=np.uint8),(3,3),.5)
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for factor,name in zip([1,2,4],v.NAMES):
+                frames = []
+                for dx in [0,1,0]:
+                    moved = cv2.warpAffine(base,np.array([[1.,0,dx],[0,1.,0]]),(hw[1],hw[0]))
+                    frames.append(cv2.warpPerspective(moved,np.linalg.inv(hzoom(hw,factor)),(hw[1],hw[0])))
+                write_video(case/f'{name}.mp4',frames)
+            report = v.run_spiral_case(case,dict(frames_per_segment=3,match_max_side=256))
+            self.assertEqual(report['status'],'ok')
+            self.assertEqual(report['unavailable_close_phases'],0)
+            self.assertEqual(len(read_video(case/'spiral_blending/spiral_roundtrip.mp4')),6)
+
+    def test_unalignable_case_has_failed_report_and_releases_video_handles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for name in v.NAMES:
+                write_video(case/f'{name}.mp4',[np.zeros((32,40,3),np.uint8)]*3)
+            with patch.object(v.PairAligner,'update',return_value=(None,dict(method='unavailable'))):
+                with self.assertRaisesRegex(ValueError,'Cannot align close'):
+                    v.run_spiral_case(case)
+            report = json.loads((case/'spiral_blending/run_report.json').read_text())
+            self.assertEqual(report['status'],'failed')

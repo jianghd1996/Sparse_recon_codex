@@ -1,0 +1,366 @@
+"""Phase-aligned three-video alpha blend: orbit forward while zooming in and out.
+
+Source videos supply all motion. 2D homographies align each phase's lens views;
+this does not estimate 3D poses or add physical camera height/translation.
+"""
+import json
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from .color_alignment import to_linear,to_srgb
+from .depth_pointcloud import fit_video_hw
+
+NAMES = ('long','mid','close')
+
+
+def corners(hw):
+    h,w = hw
+    return np.array([[0,0],[w-1,0],[w-1,h-1],[0,h-1]],np.float64)
+
+
+def project_quad(matrix, hw):
+    pts = np.c_[corners(hw),np.ones(4)]@matrix.T
+    if not np.isfinite(pts).all() or (pts[:,2] <= 1e-8).any():
+        raise ValueError('Invalid projected lens field of view')
+    quad = pts[:,:2]/pts[:,2:]
+    if not cv2.isContourConvex(quad.astype(np.float32)) or cv2.contourArea(quad.astype(np.float32),oriented=True) <= 0:
+        raise ValueError('Lens field of view is folded or mirrored')
+    return quad
+
+
+def interpolate_quad(a,b,t):
+    """Interpolate center and log footprint size, preserving clockwise corner order."""
+    ca,cb = a.mean(0),b.mean(0)
+    sa = np.sqrt(cv2.contourArea(a.astype(np.float32)))
+    sb = np.sqrt(cv2.contourArea(b.astype(np.float32)))
+    if min(sa,sb) <= 1e-8:
+        raise ValueError('Empty lens footprint')
+    shape = (1-t)*(a-ca)/sa+t*(b-cb)/sb
+    return (1-t)*ca+t*cb+np.exp((1-t)*np.log(sa)+t*np.log(sb))*shape
+
+
+def zoom_quad(quads, progress):
+    u = float(np.clip(progress,0,1))
+    if u <= .5:
+        return interpolate_quad(quads[0],quads[1],u*2)
+    return interpolate_quad(quads[1],quads[2],(u-.5)*2)
+
+
+class VideoReader:
+    def __init__(self,path):
+        self.path = Path(path)
+        self.cap = cv2.VideoCapture(str(path))
+        if not self.cap.isOpened():
+            self.cap.release()
+            raise ValueError(f'Cannot open {path}')
+        self.count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.fps = float(self.cap.get(cv2.CAP_PROP_FPS))
+        self.hw = (int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        if self.count < 2 or min(self.hw) < 2:
+            self.close()
+            raise ValueError(f'{path} needs at least two frames and valid dimensions')
+        if not np.isfinite(self.fps) or self.fps <= 0:
+            self.fps = 24.
+        self.index,self.frame = -1,None
+
+    def at_phase(self,phase):
+        target = int(round(np.clip(phase,0,1)*(self.count-1)))
+        if target < self.index:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES,0)
+            self.index,self.frame = -1,None
+        while self.index < target:
+            ok,bgr = self.cap.read()
+            if not ok:
+                raise RuntimeError(f'Cannot decode {self.path} frame {self.index+1}')
+            self.frame = cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
+            self.index += 1
+        return self.frame
+
+    def close(self):
+        self.cap.release()
+
+
+class PairAligner:
+    """Detail->base homography from SIFT keyframes and forward/backward LK tracks."""
+    def __init__(self,match_interval=8,max_side=960,max_hold=3):
+        self.interval,self.max_side,self.max_hold = int(match_interval),int(max_side),int(max_hold)
+        if self.interval < 1 or self.max_side < 32 or self.max_hold < 0:
+            raise ValueError('Invalid alignment parameters')
+        self.sift = cv2.SIFT_create(nfeatures=5000)
+        self.h = None
+        self.points = None
+        self.previous = None
+        self.last_index = -2
+        self.age = 0
+
+    def gray(self,image):
+        h,w = image.shape[:2]
+        scale = min(1.,self.max_side/max(h,w))
+        size = (max(2,round(w*scale)),max(2,round(h*scale)))
+        small = cv2.resize(image,size,interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small,cv2.COLOR_RGB2GRAY),np.diag([size[0]/w,size[1]/h,1.])
+
+    def fit(self,pb,pd,sb,sd,base_hw,detail_hw):
+        if len(pb) < 12:
+            raise ValueError(f'Only {len(pb)} correspondences')
+        cv2.setRNGSeed(43)
+        h,mask = cv2.findHomography(pd,pb,cv2.RANSAC,3.,maxIters=3000,confidence=.995)
+        if h is None or mask is None:
+            raise ValueError('Homography fitting failed')
+        keep = mask.ravel().astype(bool)
+        if keep.sum() < 12 or keep.mean() < .35:
+            raise ValueError(f'Unreliable fit: {keep.sum()}/{len(pb)} inliers')
+        area = cv2.contourArea(cv2.convexHull(pd[keep].astype(np.float32)))
+        if area < .005*(detail_hw[0]*sd[1,1])*(detail_hw[1]*sd[0,0]):
+            raise ValueError('Correspondences cover too little of the detail image')
+        native = np.linalg.inv(sb)@h@sd
+        native /= native[2,2]
+        quad = project_quad(native,detail_hw)
+        if cv2.contourArea(quad.astype(np.float32)) > 1.25*base_hw[0]*base_hw[1]:
+            raise ValueError('Detail footprint is larger than its wider source')
+        return native,(pb[keep].astype(np.float32),pd[keep].astype(np.float32)),dict(
+            matches=len(pb),inliers=int(keep.sum()))
+
+    def estimate(self,gb,gd,sb,sd,base_hw,detail_hw):
+        kd,dd = self.sift.detectAndCompute(gd,None)
+        if dd is None or len(dd) < 12:
+            raise ValueError('Not enough detail features')
+        bh,bw = gb.shape
+        center = np.array([bw/2,bh/2])
+        if self.h is not None:
+            q = self.h@np.array([detail_hw[1]/2,detail_hw[0]/2,1.])
+            if q[2] > 1e-8:
+                center = (sb@np.r_[q[:2]/q[2],1.])[:2]
+        failures = []
+        matcher = cv2.BFMatcher(cv2.NORM_L2)
+        for factor in [1.,1.5,2.,3.,4.,6.,8.]:
+            cw,ch = max(16,round(bw/factor)),max(16,round(bh/factor))
+            left = int(np.clip(round(center[0]-cw/2),0,max(0,bw-cw)))
+            top = int(np.clip(round(center[1]-ch/2),0,max(0,bh-ch)))
+            crop = gb[top:top+ch,left:left+cw]
+            zoom = max(gd.shape)/max(crop.shape)
+            resized = cv2.resize(crop,(max(2,round(crop.shape[1]*zoom)),max(2,round(crop.shape[0]*zoom))))
+            kb,db = self.sift.detectAndCompute(resized,None)
+            if db is None or len(db) < 12:
+                continue
+            def ratios(a,b):
+                return {(m.queryIdx,m.trainIdx) for pair in matcher.knnMatch(a,b,k=2)
+                        if len(pair) == 2 for m,n in [pair] if m.distance < .75*n.distance}
+            pairs = sorted(ratios(db,dd)&{(b,a) for a,b in ratios(dd,db)})
+            pb = np.array([[kb[a].pt[0]/(resized.shape[1]/crop.shape[1])+left,
+                            kb[a].pt[1]/(resized.shape[0]/crop.shape[0])+top] for a,_ in pairs],np.float32).reshape(-1,2)
+            pd = np.array([kd[b].pt for _,b in pairs],np.float32).reshape(-1,2)
+            try:
+                h,points,stats = self.fit(pb,pd,sb,sd,base_hw,detail_hw)
+                return h,points,dict(stats,method='sift',crop_factor=factor)
+            except ValueError as error:
+                failures.append(str(error))
+        raise ValueError('SIFT alignment failed: '+('; '.join(failures[-2:]) or 'no feature matches'))
+
+    def track(self,gb,gd,sb,sd,base_hw,detail_hw):
+        if self.points is None or self.previous is None:
+            raise ValueError('No correspondence tracks')
+        tracked,masks = [],[]
+        for old,new,p in zip(self.previous,(gb,gd),self.points):
+            p = p.reshape(-1,1,2)
+            q,ok,_ = cv2.calcOpticalFlowPyrLK(old,new,p,None,winSize=(21,21),maxLevel=3)
+            if q is None:
+                raise ValueError('Optical flow tracking failed')
+            back,back_ok,_ = cv2.calcOpticalFlowPyrLK(new,old,q,None,winSize=(21,21),maxLevel=3)
+            if back is None:
+                raise ValueError('Reverse optical flow tracking failed')
+            good = ok.ravel().astype(bool)&back_ok.ravel().astype(bool)&np.isfinite(q.reshape(-1,2)).all(1)
+            good &= np.linalg.norm(back.reshape(-1,2)-p.reshape(-1,2),axis=1) < 1.5
+            tracked.append(q.reshape(-1,2));masks.append(good)
+        good = masks[0]&masks[1]
+        h,points,stats = self.fit(tracked[0][good],tracked[1][good],sb,sd,base_hw,detail_hw)
+        return h,points,dict(stats,method='tracked')
+
+    def update(self,base,detail,index):
+        gb,sb = self.gray(base);gd,sd = self.gray(detail)
+        can_track = self.last_index == index-1 and self.points is not None
+        prefer_track = can_track and index%self.interval != 0
+        attempts = ['track','estimate'] if prefer_track else ['estimate']+(['track'] if can_track else [])
+        errors = []
+        result = None
+        for method in attempts:
+            try:
+                result = getattr(self,method)(gb,gd,sb,sd,base.shape[:2],detail.shape[:2])
+                break
+            except (ValueError,cv2.error) as error:
+                errors.append(str(error))
+        self.previous,self.last_index = (gb,gd),index
+        if result is not None:
+            self.h,self.points,stats = result
+            self.age = 0
+            return self.h.copy(),dict(stats,held_frames=0)
+        self.points = None
+        self.age += 1
+        if self.h is not None and self.age <= self.max_hold:
+            return self.h.copy(),dict(method='held',held_frames=self.age,errors=errors)
+        return None,dict(method='unavailable',held_frames=self.age,errors=errors)
+
+
+class FrameBlender:
+    def __init__(self,image_hws,feather=.08):
+        if not 0 < feather < .5:
+            raise ValueError('Feather fraction must be between 0 and 0.5')
+        self.masks = []
+        for i,(h,w) in enumerate(image_hws):
+            mask = np.ones((h,w),np.float32)
+            if i:
+                y,x = np.indices((h,w),dtype=np.float32)
+                d = np.minimum.reduce([x,w-1-x,y,h-1-y])
+                t = np.clip(d/max(1,feather*min(h,w)),0,1)
+                mask = cv2.GaussianBlur(t*t*(3-2*t),(0,0),max(.5,.01*min(h,w)))
+                mask[[0,-1],:] = 0;mask[:,[0,-1]] = 0
+            self.masks.append(mask)
+
+    def render(self,images,homographies,quad,out_hw):
+        h,w = out_hw
+        target = cv2.getPerspectiveTransform(quad.astype(np.float32),corners(out_hw).astype(np.float32))
+        color = np.zeros((h,w,3),np.float32)
+        weights = np.zeros((h,w,3),np.float32)
+        for i,(image,source_to_long,mask) in enumerate(zip(images,homographies,self.masks)):
+            if source_to_long is None:
+                continue
+            matrix = target@source_to_long
+            rgb,alpha = to_linear(image)*mask[:,:,None],mask
+            inverse = np.linalg.inv(matrix)
+            q = inverse@np.array([w/2,h/2,1.])
+            jac = (inverse[:2,:2]*q[2]-q[:2,None]*inverse[2,:2])/max(q[2]**2,1e-12)
+            shrink = np.sqrt(abs(np.linalg.det(jac)))
+            level = max(0,int(np.floor(np.log2(max(shrink,1.)))))
+            for _ in range(min(level,8)):
+                if min(alpha.shape) < 16:
+                    break
+                rgb,alpha = cv2.pyrDown(rgb),cv2.pyrDown(alpha)
+                matrix = matrix@np.diag([2.,2.,1.])
+            warped = cv2.warpPerspective(rgb,matrix,(w,h),flags=cv2.INTER_LINEAR)
+            a = cv2.warpPerspective(alpha,matrix,(w,h),flags=cv2.INTER_LINEAR).clip(0,1)
+            color = warped+color*(1-a[:,:,None])
+            weights *= 1-a[:,:,None]
+            weights[:,:,i] += a
+        coverage = weights.sum(2)
+        np.divide(color,coverage[:,:,None],out=color,where=coverage[:,:,None] > 1e-8)
+        np.divide(weights,coverage[:,:,None],out=weights,where=coverage[:,:,None] > 1e-8)
+        return to_srgb(color),weights,float((coverage > 1e-8).mean())
+
+
+def run_spiral_case(case_dir, settings=None):
+    cfg = dict(fps=None,frames_per_segment=None,feather_fraction=.08,
+               match_interval=8,match_max_side=960,max_hold_frames=3)
+    cfg.update(settings or {})
+    case = Path(case_dir)
+    if not case.is_dir():
+        raise FileNotFoundError(case)
+    output = case/'spiral_blending'
+    output.mkdir(parents=True,exist_ok=True)
+    preview = output/'preview';preview.mkdir(exist_ok=True)
+    readers,writers = [],[]
+    records,timeline = [],[]
+    report = dict(status='running',settings=cfg,phase_aligned=True,
+                  motion='source phase always increases; only zoom direction reverses')
+    started = time.perf_counter()
+    try:
+        readers = []
+        for name in NAMES:
+            readers.append(VideoReader(case/f'{name}.mp4'))
+        fps = float(readers[0].fps if cfg['fps'] is None else cfg['fps'])
+        if not np.isfinite(fps) or fps <= 0:
+            raise ValueError('FPS must be positive')
+        count = (round(readers[0].count/readers[0].fps*fps) if cfg['frames_per_segment'] is None
+                 else int(cfg['frames_per_segment']))
+        if count < 2:
+            raise ValueError('Each output segment needs at least two frames')
+        hw = fit_video_hw([r.hw for r in readers])
+        h,w = hw
+        output_paths = [output/'spiral_long_to_close.mp4',output/'spiral_close_to_long.mp4',output/'spiral_roundtrip.mp4']
+        for path in output_paths:
+            writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w+w%2,h+h%2))
+            writers.append(writer)
+            if not writer.isOpened():
+                raise RuntimeError(f'Cannot open output video {path}')
+        aligners = [PairAligner(cfg['match_interval'],cfg['match_max_side'],cfg['max_hold_frames']) for _ in range(3)]
+        blender = FrameBlender([r.hw for r in readers],cfg['feather_fraction'])
+        for pattern in ['in_*.png','out_*.png']:
+            for path in preview.glob(pattern):
+                path.unlink()
+        geometry = []
+        last_mid,last_close = None,None
+        for segment in range(2):
+            for j in range(count):
+                phase = j/(count-1)
+                images = [r.at_phase(phase) for r in readers]
+                if segment == 0:
+                    mid,mid_stats = aligners[0].update(images[0],images[1],j)
+                    close_mid,close_stats = aligners[1].update(images[1],images[2],j)
+                    direct_stats = None
+                    close = mid@close_mid if mid is not None and close_mid is not None else None
+                    if close is None:
+                        if last_close is not None:
+                            aligners[2].h = last_close.copy()
+                        close,direct_stats = aligners[2].update(images[0],images[2],j)
+                    if mid is not None:
+                        last_mid = mid.copy()
+                    if close is not None:
+                        last_close = close.copy()
+                    if last_close is None:
+                        records.append(dict(phase=phase,source_frames=[r.index for r in readers],
+                            mid=mid_stats,close_via_mid=close_stats,close_direct=direct_stats))
+                        raise ValueError('Cannot align close to long at the first phase; check videos or matching settings')
+                    qm = project_quad(last_mid,readers[1].hw) if last_mid is not None else None
+                    qc = project_quad(last_close,readers[2].hw)
+                    ql = corners(readers[0].hw)
+                    if qm is None:
+                        qm = interpolate_quad(ql,qc,.5)
+                    quads = [ql,qm,qc]
+                    homographies = [np.eye(3),mid,close]
+                    geometry.append((homographies,quads))
+                    records.append(dict(phase=phase,source_frames=[r.index for r in readers],mid=mid_stats,
+                        close_via_mid=close_stats,close_direct=direct_stats,
+                        detail_to_long=[m.tolist() if m is not None else None for m in homographies]))
+                else:
+                    homographies,quads = geometry[j]
+                t = .5-.5*np.cos(np.pi*phase)
+                progress = t if segment == 0 else 1-t
+                quad = zoom_quad(quads,progress)
+                rgb,weights,coverage = blender.render(images,homographies,quad,hw)
+                timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
+                    unwrapped_phase=segment+phase,zoom_progress=progress,
+                    source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist()))
+                if j in {0,count//2,count-1}:
+                    stem = f'{"in" if segment == 0 else "out"}_{j:06d}'
+                    Image.fromarray(rgb).save(preview/f'{stem}.png')
+                    Image.fromarray(np.rint(weights*255).clip(0,255).astype(np.uint8)).save(preview/f'{stem}_weights.png')
+                bgr = cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
+                if h%2 or w%2:
+                    bgr = cv2.copyMakeBorder(bgr,0,h%2,0,w%2,cv2.BORDER_CONSTANT)
+                writers[segment].write(bgr);writers[2].write(bgr)
+                if j == 0 or (j+1)%20 == 0 or j == count-1:
+                    print(f'[Spiral blend] {case.name} {segment+1}/2 {j+1}/{count}; phase={phase:.3f}; zoom={progress:.3f}; coverage={coverage:.3f}',flush=True)
+        report.update(status='ok',fps=fps,frames_per_segment=count,total_frames=count*2,
+            render_hw=list(hw),input_videos={name:dict(frames=r.count,fps=r.fps,hw=list(r.hw)) for name,r in zip(NAMES,readers)},
+            unavailable_mid_phases=sum(row['detail_to_long'][1] is None for row in records),
+            unavailable_close_phases=sum(row['detail_to_long'][2] is None for row in records),
+            outputs=[str(path) for path in output_paths])
+    except Exception as error:
+        report.update(status='failed',error=str(error))
+        raise
+    finally:
+        for writer in writers:
+            writer.release()
+        for reader in readers:
+            reader.close()
+        report['total_seconds'] = time.perf_counter()-started
+        with open(output/'alignment.json','w',encoding='utf-8') as file:
+            json.dump(records,file,indent=2)
+        with open(output/'timeline.json','w',encoding='utf-8') as file:
+            json.dump(timeline,file,indent=2)
+        with open(output/'run_report.json','w',encoding='utf-8') as file:
+            json.dump(report,file,indent=2)
+    return report
