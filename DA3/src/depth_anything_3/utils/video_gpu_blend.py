@@ -27,6 +27,12 @@ class TensorFrameBlender(FrameBlender):
         self.kernel = (k[:,None]*k[None,:])[None,None].repeat(4,1,1,1)
         self.grids = {}
 
+    def set_border_trim(self,border_trim):
+        if self.border_trim == border_trim:
+            return
+        super().set_border_trim(border_trim)
+        self.masks = [self.torch.as_tensor(mask,device=self.device)[None,None] for mask in self.masks]
+
     def normalized_grid(self,u,v,hw):
         torch = self.torch
         h,w = hw

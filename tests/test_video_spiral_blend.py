@@ -181,7 +181,7 @@ class VideoSpiralBlendTest(unittest.TestCase):
 
     def test_fixed_long_view_replaces_details_without_zoom_and_trims_later_borders(self):
         hw = (64,80)
-        count = 3
+        count = 9
         with tempfile.TemporaryDirectory() as temp:
             case = Path(temp)
             for channel,name in enumerate(v.NAMES):
@@ -203,11 +203,17 @@ class VideoSpiralBlendTest(unittest.TestCase):
                 self.assertGreater(int(frame[32,40,2]),200)  # close center
                 self.assertGreater(int(frame[2,2,0]),200)  # long background
             timeline = json.loads((output/'timeline.json').read_text())
-            self.assertEqual([r['source_frames'][0] for r in timeline],[0,1,2])
-            self.assertEqual([r['detail_border_trim'] for r in timeline],[0.,.15,.15])
+            self.assertEqual([r['source_frames'][0] for r in timeline],list(range(count)))
+            trims = [r['detail_border_trim'] for r in timeline]
+            self.assertEqual(trims[0],0.)
+            self.assertEqual(trims[-1],.15)
+            self.assertTrue(np.all(np.diff(trims)>0))
+            self.assertLess(trims[1],.02)
+            self.assertAlmostEqual(trims[4],.075)
             matches = [json.loads(line) for line in (output/'match_frames.jsonl').read_text().splitlines()]
             self.assertEqual(len(matches),count)
-            self.assertEqual([row['frame'] for row in matches],[0,1,2])
+            self.assertEqual([row['frame'] for row in matches],list(range(count)))
+            self.assertEqual([row['detail_border_trim'] for row in matches],trims)
             self.assertEqual(matches[1]['close']['route'],'via_mid')
             self.assertEqual(matches[1]['mid']['pair']['method'],'test')
             self.assertLess(matches[1]['close']['stabilized']['max_corner_step_long_px'],1e-4)
@@ -218,7 +224,7 @@ class VideoSpiralBlendTest(unittest.TestCase):
                 self.assertEqual(row['zoom_progress'],0.)
                 np.testing.assert_array_equal(row['target_quad_in_long'],v.corners(hw))
             self.assertFalse((output/'spiral_roundtrip.mp4').exists())
-            self.assertTrue((output/'preview/long_000002_compare.png').is_file())
+            self.assertTrue((output/'preview/long_000008_compare.png').is_file())
 
     def test_trim_excludes_blurry_band_and_feathers_inside_valid_detail(self):
         hw = (100,160)

@@ -9,10 +9,13 @@ aspect/native size, capped at 1080p without upscaling (odd sizes padded for MP4)
 First/middle/last previews include `long_*_compare.png`: input long on the left,
 replacement on the right. Source files remain untouched.
 
-Generated detail-video borders may be blurry. On frames after native frame zero,
-trim each side of mid/close by `detail_border_trim` times that axis's dimension,
-then feather **inside** the retained region. Frame zero uses the full detail
-footprint with the normal border feather. Long stays a full-canvas background;
+Generated detail-video borders may be blurry. Gradually trim each side of
+mid/close by `detail_border_trim` times that axis's dimension, then feather
+**inside** the retained region. Frame zero uses the full detail footprint with
+the normal border feather. `border_trim_transition_frames=8` uses smoothstep
+from zero trim at frame 0 to the full trim at frame 8. Set it to zero for the
+old abrupt switch. The same blender and GPU grids are reused; only masks change
+during the transition. Long stays a full-canvas background;
 its blurry outer border cannot be recovered from narrower views. Trim is a fixed
 exclusion band, not an automatic blur detector; adjust it to the case (`0` disables).
 Matching/local-flow estimation still sees the original frames; trimming controls
@@ -259,3 +262,13 @@ can still be projective because mid-to-long is a homography. First-frame
 anchoring, alpha ownership and border trimming are unchanged. Set
 `close_alignment_model="homography"` for the previous experiment. Console close
 status includes `/sim` or `/H`; full pair diagnostics record the model.
+
+
+## Mid stability and first-frame transition
+
+Mid retains its homography fitting and now uses independent defaults
+`mid_alignment_smoothing=2.5` (previously 1.5) and `mid_local_temporal_alpha=0.2`
+(previously 0.35). Close retains the prior settings. These moderate temporal
+constraints reduce mid corner and residual-flow jitter but can increase lag
+when the actual correspondence changes quickly. `timeline.json` and
+`match_frames.jsonl` record the active per-frame trim.

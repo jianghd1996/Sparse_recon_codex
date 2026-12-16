@@ -267,14 +267,31 @@ class PairAligner:
         return None,dict(method='unavailable',model=self.model,held_frames=self.age,errors=errors)
 
 
+def border_trim_at_frame(frame,trim,transition_frames):
+    """Ease from full first-frame coverage to the requested trim."""
+    if frame == 0:
+        return 0.
+    if transition_frames <= 0:
+        return float(trim)
+    t = min(1.,frame/transition_frames)
+    return float(trim*t*t*(3-2*t))
+
+
 class FrameBlender:
     def __init__(self,image_hws,feather=.08,border_trim=0.):
         if not 0 < feather < .5:
             raise ValueError('Feather fraction must be between 0 and 0.5')
+        self.image_hws,self.feather = list(image_hws),float(feather)
+        self.border_trim = None
+        FrameBlender.set_border_trim(self,border_trim)
+
+    def set_border_trim(self,border_trim):
         if not 0 <= border_trim < .5:
             raise ValueError("Border trim must be between 0 and 0.5")
+        if self.border_trim == border_trim:
+            return
         self.masks = []
-        for i,(h,w) in enumerate(image_hws):
+        for i,(h,w) in enumerate(self.image_hws):
             mask = np.ones((h,w),np.float32)
             if i:
                 y,x = np.indices((h,w),dtype=np.float32)
@@ -283,12 +300,13 @@ class FrameBlender:
                     # Trim each axis by its own dimension; feather inward only.
                     d = np.minimum.reduce([x-border_trim*w,w-1-x-border_trim*w,
                                            y-border_trim*h,h-1-y-border_trim*h])
-                t = np.clip(d/max(1,feather*min(h,w)),0,1)
+                t = np.clip(d/max(1,self.feather*min(h,w)),0,1)
                 mask = cv2.GaussianBlur(t*t*(3-2*t),(0,0),max(.5,.01*min(h,w)))
                 if border_trim:
                     mask[d <= 0] = 0
                 mask[[0,-1],:] = 0;mask[:,[0,-1]] = 0
             self.masks.append(mask)
+        self.border_trim = border_trim
 
     def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True):
         h,w = out_hw
@@ -336,11 +354,11 @@ def run_spiral_case(case_dir, settings=None):
                match_interval=1,match_max_side=960,max_hold_frames=1,
                local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
                flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu",
-               enable_zoom=True,detail_border_trim=0.,
+               enable_zoom=True,detail_border_trim=0.,border_trim_transition_frames=8,
                alignment_smoothing=1.5,alignment_max_step=.025,
                alignment_outlier_threshold=.08,alignment_max_gap=3,
                local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False,
-               close_alignment_model="similarity")
+               close_alignment_model="similarity",mid_alignment_smoothing=2.5,mid_local_temporal_alpha=.2)
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -375,7 +393,8 @@ def run_spiral_case(case_dir, settings=None):
             from .video_gpu_blend import TensorFrameBlender
             return TensorFrameBlender([r.hw for r in readers],cfg['feather_fraction'],cfg['blend_device'],trim)
         blender = make_blender(0.)
-        trimmed_blender = make_blender(cfg['detail_border_trim']) if cfg['detail_border_trim'] else blender
+        if not 0 <= cfg['detail_border_trim'] < .5 or cfg['border_trim_transition_frames'] < 0:
+            raise ValueError('Invalid border trim or transition length')
         report['blend_device'] = str(cfg['blend_device'])
         report['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
         report['detail_alpha_policy'] = 'geometric_coverage_and_feather_only'
@@ -435,7 +454,7 @@ def run_spiral_case(case_dir, settings=None):
         raw_geometry = geometry
         stable_geometry,temporal_stats = stabilize_alignment(raw_geometry,[r.hw for r in readers],
             cfg['alignment_smoothing'],cfg['alignment_max_step'],
-            cfg['alignment_outlier_threshold'],cfg['alignment_max_gap'])
+            cfg['alignment_outlier_threshold'],cfg['alignment_max_gap'],mid_sigma=cfg['mid_alignment_smoothing'])
         geometry = smooth_geometry(stable_geometry,cfg['trajectory_smoothing'])
         for row,raw,planned,stats in zip(records,raw_geometry,geometry,temporal_stats):
             row['raw_detail_to_long'] = row['detail_to_long']
@@ -458,7 +477,9 @@ def run_spiral_case(case_dir, settings=None):
         refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
         local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
         for segment in range(segments):
-            residual_filters = [TemporalResidualFilter(cfg['local_temporal_alpha'],cfg['local_temporal_max_step']) for _ in NAMES]
+            residual_filters = [TemporalResidualFilter(
+                cfg['mid_local_temporal_alpha'] if lens == 1 else cfg['local_temporal_alpha'],
+                cfg['local_temporal_max_step']) for lens in range(len(NAMES))]
             for j in range(count):
                 phase = j/(count-1)
                 images = [r.at_phase(phase) for r in readers]
@@ -475,7 +496,7 @@ def run_spiral_case(case_dir, settings=None):
                             continue
                         correction,quality,diagnostic = refiner.compute(images[0],images[lens],homographies[lens])
                         correction = residual_filters[lens].update(correction)
-                        quality['temporal_alpha'] = cfg['local_temporal_alpha']
+                        quality['temporal_alpha'] = residual_filters[lens].alpha
                         quality['temporal_max_step_work_px'] = cfg['local_temporal_max_step']
                         residuals[lens] = correction
                         dy,dx = np.indices(correction['confidence'].shape,dtype=np.float32)
@@ -486,21 +507,21 @@ def run_spiral_case(case_dir, settings=None):
                             save_alignment_preview(diagnostic,preview/f'align_{NAMES[lens]}_{j:06d}.png')
                     local_seconds += time.perf_counter()-local_started
                 composition_started = time.perf_counter()
-                # Only native frame zero is trusted at the full detail borders.
-                # Normally phase-aligned videos all leave it on the second frame.
-                active_blender = blender if all(r.index == 0 for r in readers) else trimmed_blender
-                rgb,weights,coverage = active_blender.render(images,homographies,quad,hw,residuals,
+                # Move the feathered boundary gradually after the trusted first frame.
+                trim = border_trim_at_frame(j,cfg['detail_border_trim'],cfg['border_trim_transition_frames'])
+                blender.set_border_trim(trim)
+                rgb,weights,coverage = blender.render(images,homographies,quad,hw,residuals,
                     download_weights=(j in {0,count//2,count-1}))
                 composition_seconds += time.perf_counter()-composition_started
                 timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
                     unwrapped_phase=segment+phase,zoom_progress=progress,
                     source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
                     local_alignment=local_stats,temporal_alignment=records[j]['temporal_alignment'],
-                    detail_border_trim=0. if active_blender is blender else cfg['detail_border_trim']))
+                    detail_border_trim=trim))
                 # One structured line per rendered frame, flushed for live debugging.
                 row = records[j]
                 diagnostic = dict(case=case.name,frame=segment*count+j,segment=segment,
-                    phase=phase,source_frames=[r.index for r in readers],coverage=coverage,
+                    phase=phase,source_frames=[r.index for r in readers],coverage=coverage,detail_border_trim=trim,
                     mid=dict(pair=row['mid'],**row['footprints']['mid'],
                              temporal=row['temporal_alignment'].get('1'),local=local_stats.get('mid')),
                     close=dict(route='direct' if row['close_direct'] is not None else 'via_mid',

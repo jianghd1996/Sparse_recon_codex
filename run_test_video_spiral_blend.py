@@ -16,6 +16,7 @@ if __name__ == '__main__':
         "enable_zoom":false,
         "print_frame_matches":true,
         "detail_border_trim":0.08,
+        "border_trim_transition_frames":8,
         "fps":null,
         "frames_per_segment":null,
         "feather_fraction":0.08,
@@ -29,10 +30,12 @@ if __name__ == '__main__':
         "flow_max_shift":24.0,
         "trajectory_smoothing":2.0,
         "alignment_smoothing":1.5,
+        "mid_alignment_smoothing":2.5,
         "alignment_max_step":0.025,
         "alignment_outlier_threshold":0.08,
         "alignment_max_gap":3,
         "local_temporal_alpha":0.35,
+        "mid_local_temporal_alpha":0.2,
         "local_temporal_max_step":1.5,
         "blend_device":"cuda:0"
     }'''

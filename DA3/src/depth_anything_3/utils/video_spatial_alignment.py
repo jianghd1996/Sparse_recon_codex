@@ -27,7 +27,7 @@ def smooth_geometry(geometry,sigma=2.):
     return result
 
 
-def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_threshold=.08,max_gap=3):
+def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_threshold=.08,max_gap=3,mid_sigma=None):
     """Regularize projected lens corners, then recover homographies (not H entries).
 
     Distances are relative to the lens footprint diagonal in long coordinates.
@@ -35,7 +35,7 @@ def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_thres
     The first accepted frame in each run is anchored. Long's camera never moves.
     """
     from .video_spiral_blend import corners,project_quad
-    values = [sigma,max_step,outlier_threshold]
+    values = [sigma,max_step,outlier_threshold]+([] if mid_sigma is None else [mid_sigma])
     if not np.isfinite(values).all() or min(values) < 0 or max_gap < 0 or int(max_gap) != max_gap:
         raise ValueError('Invalid temporal alignment settings')
     result = [([None if h is None else h.copy() for h in hs],
@@ -44,6 +44,7 @@ def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_thres
     if not geometry:
         return result,events
     for lens in [1,2]:
+        lens_sigma = mid_sigma if lens == 1 and mid_sigma is not None else sigma
         points = np.full((len(geometry),4,2),np.nan)
         status = ['missing']*len(geometry)
         for j,(hs,_) in enumerate(geometry):
@@ -80,7 +81,7 @@ def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_thres
         ends = np.flatnonzero(finite&~np.r_[finite[1:],False])+1
         for start,end in zip(starts,ends):
             run = points[start:end].copy()
-            filtered = gaussian_filter1d(run,sigma=sigma,axis=0,mode='nearest') if sigma else run.copy()
+            filtered = gaussian_filter1d(run,sigma=lens_sigma,axis=0,mode='nearest') if lens_sigma else run.copy()
             filtered[0] = run[0]  # respect the first-frame calibration
             for k in range(1,len(filtered)):
                 if max_step:

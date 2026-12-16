@@ -47,6 +47,19 @@ class TensorVideoBlendTest(unittest.TestCase):
         np.testing.assert_allclose(aw,ew,atol=.02)
         self.assertEqual(aw[0,0,0],1.)
 
+    def test_dynamic_trim_updates_tensor_mask_without_recreating_blender(self):
+        hw,images,hs = self.scene()
+        blender = g.TensorFrameBlender([hw]*3,device='cpu')
+        initial = blender.masks[-1].clone()
+        for trim in [.02,.06,.08,0.]:
+            blender.set_border_trim(trim)
+            expected,ew,_ = v.FrameBlender([hw]*3,border_trim=trim).render(images,hs,v.corners(hw),hw)
+            actual,aw,_ = blender.render(images,hs,v.corners(hw),hw)
+            self.assertLess(abs(expected.astype(float)-actual).mean(),1.)
+            np.testing.assert_allclose(aw,ew,atol=.02)
+            self.assertEqual(aw[0,0,0],1.)
+        torch.testing.assert_close(blender.masks[-1],initial)
+
     def test_tensor_identity_close_keeps_native_checkerboard(self):
         hw,images,hs = self.scene()
         y,x = np.indices(hw)
