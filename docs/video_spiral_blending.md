@@ -218,7 +218,7 @@ continues to affect only the optional zoom framing, not the fixed-long canvas.
 ## Per-frame matching logs
 
 The batch entry sets `print_frame_matches=true`. Every rendered frame prints one
-`[Lens match]` JSON line and always flushes the identical record (without prefix)
+compact `[Match]` summary line and always flushes the complete JSON record
 to `<case>/spiral_blending/match_frames.jsonl`. Set the flag false to silence
 console lines while keeping the file. Capture the entire console with:
 
@@ -238,3 +238,10 @@ is close-to-mid and is **not** an end-to-end close-to-long error.
 Send `match_frames.jsonl` for quick analysis, preferably together with
 `alignment.json` and `timeline.json` for matrices and render settings. The JSONL
 is flushed frame by frame so a partially completed render is still diagnosable.
+
+Console summary fields: `n=inliers/matches`, `err=median reprojection error` in
+matching-base pixels, `step=raw->stabilized maximum corner displacement` in native
+long pixels. First-frame/missing measurements display `-`. Abnormal temporal
+status and a short failure reason appear when relevant. Close's `via_mid` error
+is measured in the resized mid image; it is not directly comparable to mid's error.
+The JSONL still retains centers/bounds, local flow metrics and full failure text.

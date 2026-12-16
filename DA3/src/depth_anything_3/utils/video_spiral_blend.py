@@ -64,6 +64,31 @@ def footprint_summary(matrix,previous,source_hw):
         max_corner_step_long_px=float(np.linalg.norm(q-prior,axis=1).max()) if prior is not None else None)
 
 
+def format_match_summary(row):
+    """Compact console view; complete diagnostics remain in the JSONL file."""
+    def number(value):
+        return '-' if value is None else f'{value:.1f}'
+    parts = [f"[Match] {row['case']} f={row['frame']}"]
+    for name in ['mid','close']:
+        lens = row[name]
+        pair = lens.get('pair') or {}
+        raw,stable = lens.get('raw') or {},lens.get('stabilized') or {}
+        state = (lens.get('temporal') or {}).get('status','unknown')
+        status = pair.get('method','unavailable')
+        if state != 'matched':
+            status += '/'+state
+        if name == 'close':
+            status += '/'+lens['route']
+        detail = (f"{name}={status} n={pair.get('inliers','-')}/{pair.get('matches','-')} "
+                  f"err={number(pair.get('median_error_px'))} "
+                  f"step={number(raw.get('max_corner_step_long_px'))}->{number(stable.get('max_corner_step_long_px'))}")
+        if pair.get('errors'):
+            reason = ' '.join(str(pair['errors'][-1]).split())
+            detail += ' reason='+reason[:80]
+        parts.append(detail)
+    return ' | '.join(parts)
+
+
 class VideoReader:
     def __init__(self,path):
         self.path = Path(path)
@@ -463,7 +488,7 @@ def run_spiral_case(case_dir, settings=None):
                 line = json.dumps(diagnostic,ensure_ascii=False,allow_nan=False)
                 frame_log.write(line+'\n');frame_log.flush()
                 if cfg['print_frame_matches']:
-                    print('[Lens match] '+line,flush=True)
+                    print(format_match_summary(diagnostic),flush=True)
                 if j in {0,count//2,count-1}:
                     prefix = ('in' if segment == 0 else 'out') if cfg['enable_zoom'] else 'long'
                     stem = f'{prefix}_{j:06d}'
