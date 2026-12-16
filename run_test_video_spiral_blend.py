@@ -26,6 +26,12 @@ if __name__ == '__main__':
         "flow_fb_threshold":1.5,
         "flow_max_shift":24.0,
         "trajectory_smoothing":2.0,
+        "alignment_smoothing":1.5,
+        "alignment_max_step":0.025,
+        "alignment_outlier_threshold":0.08,
+        "alignment_max_gap":3,
+        "local_temporal_alpha":0.35,
+        "local_temporal_max_step":1.5,
         "blend_device":"cuda:0"
     }'''
     settings = json.loads(json_str)

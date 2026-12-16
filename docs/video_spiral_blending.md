@@ -177,3 +177,39 @@ sampling-correction confidence, while `*_weights.png` shows actual lens weights.
 The report records these separately as `local_confidence_policy` and
 `detail_alpha_policy`. This corrects cross-lens flashing; it does not by itself
 eliminate all temporal variation in the estimated displacements.
+
+
+## Temporal stability of the actual replacement regions
+
+`alignment_smoothing=1.5` now smooths **source-to-long warps**, rather than only
+the optional zoom framing. It operates on each detail image's projected four
+corners and refits a homography; matrix coefficients are not averaged.
+
+- A five-frame temporal median detects corner outliers exceeding
+  `alignment_outlier_threshold=0.08` times the lens footprint diagonal.
+- Interior missing/rejected runs up to `alignment_max_gap=3` frames are
+  interpolated. Longer failures stay unavailable rather than freezing an old
+  match indefinitely.
+- Gaussian smoothing uses sigma `alignment_smoothing` in output frames. Each
+  contiguous run's first valid frame is anchored, including the trusted first
+  video frame.
+- `alignment_max_step=0.025` caps the largest corner displacement per output
+  frame to 2.5% of the **previous detail footprint diagonal**, in long coordinates.
+  This bounds translation, scale and projective corner motion together.
+- Local residuals use EMA `local_temporal_alpha=0.35` and a per-frame vector-change
+  cap `local_temporal_max_step=1.5` in flow-work pixels. Confidence is applied
+  before filtering the effective offset; it never gates layer opacity. Filters
+  reset between playback cycles and after missing global matches.
+
+`alignment.json` keeps both `raw_detail_to_long` and the rendered `detail_to_long`,
+plus per-frame rejection/interpolation status and corner adjustment. `timeline.json`
+includes temporal/local settings and diagnostics. Raw matching quality fields
+still describe the original estimator, not a new reprojection score after filtering.
+
+This prior trades some exact per-frame registration for continuity, assuming small
+inter-frame viewpoint changes. Fast real motion can lag under a tight step cap;
+raise `alignment_max_step` / `local_temporal_alpha` or lower the smoothing sigma
+if needed. It cannot fix incorrect but consistently wrong matches. Set smoothing,
+step cap, outlier threshold and max gap to zero, and local alpha to 1 with local
+step cap zero, to recover independent frame alignment. Existing `trajectory_smoothing`
+continues to affect only the optional zoom framing, not the fixed-long canvas.

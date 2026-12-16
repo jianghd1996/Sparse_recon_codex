@@ -122,3 +122,71 @@ class VideoSpatialAlignmentTest(unittest.TestCase):
         for old,new in zip(original,smooth):
             self.assertIs(old[0],new[0])
         np.testing.assert_array_equal([quads for _,quads in original],raw)
+
+
+class TemporalAlignmentTest(unittest.TestCase):
+    def geometry(self,offsets):
+        result = []
+        for offset in offsets:
+            hs = [np.eye(3)]
+            for scale,origin in [(.5,(40,30)),(.25,(60,45))]:
+                hs.append(None if offset is None else np.array([[scale,0,origin[0]+offset],
+                    [0,scale,origin[1]],[0,0,1.]]))
+            qs = [v.corners((120,160))]
+            qs.extend([v.project_quad(h,(120,160)) if h is not None else qs[0].copy() for h in hs[1:]])
+            result.append((hs,qs))
+        return result
+
+    def test_jitter_reduced_first_frame_anchored_and_real_drift_preserved(self):
+        offsets = np.arange(31)*.6+np.r_[0,np.tile([2.,-2.],15)]
+        raw = self.geometry(offsets)
+        stable,_ = a.stabilize_alignment(raw,[(120,160)]*3)
+        for lens in [1,2]:
+            before = np.array([q[lens].mean(0) for _,q in raw])
+            after = np.array([q[lens].mean(0) for _,q in stable])
+            np.testing.assert_allclose(stable[0][0][lens],raw[0][0][lens],atol=1e-6)
+            self.assertLess(np.linalg.norm(np.diff(after,n=2,axis=0)),np.linalg.norm(np.diff(before,n=2,axis=0))*.25)
+            self.assertGreater(after[-1,0]-after[0,0],14.)
+            # Source estimates were not mutated.
+            np.testing.assert_array_equal(raw[-1][0][lens][0,2],([40,60][lens-1]+offsets[-1]))
+
+    def test_single_bad_match_interpolated_instead_of_accepted(self):
+        raw = self.geometry([0,1,2,80,4,5,6])
+        stable,stats = a.stabilize_alignment(raw,[(120,160)]*3,sigma=0,max_step=0)
+        self.assertEqual(stats[3]['2']['status'],'outlier_interpolated')
+        np.testing.assert_allclose(stable[3][0][2][0,2],63.,atol=1e-5)
+
+    def test_short_gaps_filled_long_gaps_kept_unavailable(self):
+        raw = self.geometry([0,None,2,3,None,None,None,None,8])
+        stable,stats = a.stabilize_alignment(raw,[(120,160)]*3,sigma=0,max_gap=2)
+        self.assertIsNotNone(stable[1][0][2])
+        self.assertEqual(stats[1]['2']['status'],'missing_interpolated')
+        for j in [4,5,6,7]:
+            self.assertIsNone(stable[j][0][2])
+
+    def test_corner_step_limit_and_valid_projective_warps(self):
+        raw = self.geometry([0,30,60,90,120])
+        stable,_ = a.stabilize_alignment(raw,[(120,160)]*3,sigma=0,max_step=.025,outlier_threshold=0)
+        for lens in [1,2]:
+            for previous,current in zip(stable[:-1],stable[1:]):
+                before = v.project_quad(previous[0][lens],(120,160))
+                after = v.project_quad(current[0][lens],(120,160))
+                limit = .025*np.linalg.norm(before[2]-before[0])
+                self.assertLessEqual(np.linalg.norm(after-before,axis=1).max(),limit+1e-4)
+        for args in [dict(sigma=-1),dict(max_step=float('nan')),dict(max_gap=-1)]:
+            with self.assertRaises(ValueError):
+                a.stabilize_alignment(raw,[(120,160)]*3,**args)
+
+    def test_local_effective_offsets_smoothed_limited_and_reset(self):
+        temporal = a.TemporalResidualFilter(alpha=.5,max_step=1.)
+        def correction(value,confidence=1.):
+            return dict(flow=np.full((8,10,2),value,np.float32),
+                        confidence=np.full((8,10),confidence,np.float32),scale=np.eye(3))
+        zero = temporal.update(correction(0))
+        changed = temporal.update(correction(20))
+        self.assertLessEqual(np.linalg.norm(changed['flow']-zero['flow'],axis=2).max(),1.+1e-6)
+        returned = temporal.update(correction(20,0.))
+        self.assertLess(np.linalg.norm(returned['flow']),np.linalg.norm(changed['flow']))
+        np.testing.assert_array_equal(returned['confidence'],1.)
+        temporal.reset()
+        np.testing.assert_array_equal(temporal.update(correction(0))['flow'],0.)

@@ -14,7 +14,7 @@ from PIL import Image
 
 from .color_alignment import to_linear,to_srgb
 from .depth_pointcloud import fit_video_hw,fit_render_hw
-from .video_spatial_alignment import LocalRefiner,residual_remap,smooth_geometry,save_alignment_preview
+from .video_spatial_alignment import LocalRefiner,residual_remap,smooth_geometry,save_alignment_preview,stabilize_alignment,TemporalResidualFilter
 
 NAMES = ('long','mid','close')
 
@@ -279,7 +279,10 @@ def run_spiral_case(case_dir, settings=None):
                match_interval=1,match_max_side=960,max_hold_frames=1,
                local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
                flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu",
-               enable_zoom=True,detail_border_trim=0.)
+               enable_zoom=True,detail_border_trim=0.,
+               alignment_smoothing=1.5,alignment_max_step=.025,
+               alignment_outlier_threshold=.08,alignment_max_gap=3,
+               local_temporal_alpha=.35,local_temporal_max_step=1.5)
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -370,14 +373,21 @@ def run_spiral_case(case_dir, settings=None):
             if j == 0 or (j+1)%20 == 0 or j == count-1:
                 print(f'[Spatial align] {case.name} {j+1}/{count}',flush=True)
         raw_geometry = geometry
-        geometry = smooth_geometry(raw_geometry,cfg['trajectory_smoothing'])
-        for row,raw,planned in zip(records,raw_geometry,geometry):
+        stable_geometry,temporal_stats = stabilize_alignment(raw_geometry,[r.hw for r in readers],
+            cfg['alignment_smoothing'],cfg['alignment_max_step'],
+            cfg['alignment_outlier_threshold'],cfg['alignment_max_gap'])
+        geometry = smooth_geometry(stable_geometry,cfg['trajectory_smoothing'])
+        for row,raw,planned,stats in zip(records,raw_geometry,geometry,temporal_stats):
+            row['raw_detail_to_long'] = row['detail_to_long']
+            row['detail_to_long'] = [h.tolist() if h is not None else None for h in planned[0]]
+            row['temporal_alignment'] = stats
             row['raw_view_quads'] = [q.tolist() for q in raw[1]]
             row['planned_view_quads'] = [q.tolist() for q in planned[1]]
         report['alignment_seconds'] = time.perf_counter()-alignment_started
         refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
         local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
         for segment in range(segments):
+            residual_filters = [TemporalResidualFilter(cfg['local_temporal_alpha'],cfg['local_temporal_max_step']) for _ in NAMES]
             for j in range(count):
                 phase = j/(count-1)
                 images = [r.at_phase(phase) for r in readers]
@@ -390,9 +400,16 @@ def run_spiral_case(case_dir, settings=None):
                     local_started = time.perf_counter()
                     for lens in [1,2]:
                         if homographies[lens] is None:
+                            residual_filters[lens].reset()
                             continue
                         correction,quality,diagnostic = refiner.compute(images[0],images[lens],homographies[lens])
+                        correction = residual_filters[lens].update(correction)
+                        quality['temporal_alpha'] = cfg['local_temporal_alpha']
+                        quality['temporal_max_step_work_px'] = cfg['local_temporal_max_step']
                         residuals[lens] = correction
+                        dy,dx = np.indices(correction['confidence'].shape,dtype=np.float32)
+                        diagnostic['corrected'] = cv2.remap(diagnostic['target'],
+                            dx+correction['flow'][:,:,0],dy+correction['flow'][:,:,1],cv2.INTER_LINEAR)
                         local_stats[NAMES[lens]] = quality
                         if segment == 0 and j in {0,count//2,count-1}:
                             save_alignment_preview(diagnostic,preview/f'align_{NAMES[lens]}_{j:06d}.png')
@@ -407,7 +424,7 @@ def run_spiral_case(case_dir, settings=None):
                 timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
                     unwrapped_phase=segment+phase,zoom_progress=progress,
                     source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
-                    local_alignment=local_stats,
+                    local_alignment=local_stats,temporal_alignment=records[j]['temporal_alignment'],
                     detail_border_trim=0. if active_blender is blender else cfg['detail_border_trim']))
                 if j in {0,count//2,count-1}:
                     prefix = ('in' if segment == 0 else 'out') if cfg['enable_zoom'] else 'long'

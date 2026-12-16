@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image,ImageDraw
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d,median_filter
 
 
 def smooth_geometry(geometry,sigma=2.):
@@ -25,6 +25,119 @@ def smooth_geometry(geometry,sigma=2.):
             selected.append(candidate if valid else original)
         result.append((matrices,selected))
     return result
+
+
+def stabilize_alignment(geometry,image_hws,sigma=1.5,max_step=.025,outlier_threshold=.08,max_gap=3):
+    """Regularize projected lens corners, then recover homographies (not H entries).
+
+    Distances are relative to the lens footprint diagonal in long coordinates.
+    Short missing/outlier runs interpolate offline; longer gaps remain missing.
+    The first accepted frame in each run is anchored. Long's camera never moves.
+    """
+    from .video_spiral_blend import corners,project_quad
+    values = [sigma,max_step,outlier_threshold]
+    if not np.isfinite(values).all() or min(values) < 0 or max_gap < 0 or int(max_gap) != max_gap:
+        raise ValueError('Invalid temporal alignment settings')
+    result = [([None if h is None else h.copy() for h in hs],
+               [q.copy() for q in qs]) for hs,qs in geometry]
+    events = [{} for _ in geometry]
+    if not geometry:
+        return result,events
+    for lens in [1,2]:
+        points = np.full((len(geometry),4,2),np.nan)
+        status = ['missing']*len(geometry)
+        for j,(hs,_) in enumerate(geometry):
+            if hs[lens] is not None:
+                try:
+                    points[j] = project_quad(hs[lens],image_hws[lens])
+                    status[j] = 'matched'
+                except ValueError:
+                    pass
+        # A robust temporal median identifies isolated footprint jumps. Preserve
+        # the first trusted observation rather than drifting a known first frame.
+        valid = np.isfinite(points).all(axis=(1,2))
+        ids = np.flatnonzero(valid)
+        if len(ids) >= 3 and outlier_threshold:
+            filled = np.stack([np.interp(np.arange(len(points)),ids,points[ids,k,d])
+                               for k in range(4) for d in range(2)],axis=1).reshape(-1,4,2)
+            median = median_filter(filled,size=(5,1,1),mode='nearest')
+            diagonal = np.maximum(np.linalg.norm(median[:,2]-median[:,0],axis=1),1.)
+            error = np.linalg.norm(points-median,axis=2).max(axis=1)
+            rejected = valid&(error > outlier_threshold*diagonal)
+            rejected[ids[0]] = False
+            points[rejected] = np.nan
+            for j in np.flatnonzero(rejected):
+                status[j] = 'outlier'
+        # Fill only bounded internal gaps, never extend stale matches indefinitely.
+        good = np.flatnonzero(np.isfinite(points).all(axis=(1,2)))
+        for left,right in zip(good[:-1],good[1:]):
+            if 0 < right-left-1 <= max_gap:
+                for j in range(left+1,right):
+                    points[j] = points[left]+(points[right]-points[left])*(j-left)/(right-left)
+                    status[j] += '_interpolated'
+        finite = np.isfinite(points).all(axis=(1,2))
+        starts = np.flatnonzero(finite&~np.r_[False,finite[:-1]])
+        ends = np.flatnonzero(finite&~np.r_[finite[1:],False])+1
+        for start,end in zip(starts,ends):
+            run = points[start:end].copy()
+            filtered = gaussian_filter1d(run,sigma=sigma,axis=0,mode='nearest') if sigma else run.copy()
+            filtered[0] = run[0]  # respect the first-frame calibration
+            for k in range(1,len(filtered)):
+                if max_step:
+                    diagonal = max(1.,float(np.linalg.norm(filtered[k-1,2]-filtered[k-1,0])))
+                    delta = filtered[k]-filtered[k-1]
+                    largest = float(np.linalg.norm(delta,axis=1).max())
+                    if largest > max_step*diagonal:
+                        filtered[k] = filtered[k-1]+delta*(max_step*diagonal/largest)
+            for k,j in enumerate(range(start,end)):
+                candidate = filtered[k].astype(np.float32)
+                h = cv2.getPerspectiveTransform(corners(image_hws[lens]).astype(np.float32),candidate)
+                # Convex/positive-depth checks guard a smoothed projective warp.
+                try:
+                    projected = project_quad(h,image_hws[lens])
+                except ValueError:
+                    # Hold the previous accepted warp rather than reintroduce a jump.
+                    if k:
+                        h = result[j-1][0][lens].copy()
+                        projected = result[j-1][1][lens].copy()
+                    else:
+                        continue
+                result[j][0][lens] = h
+                result[j][1][lens] = projected
+                events[j][str(lens)] = dict(status=status[j],
+                    adjustment_long_px=float(np.linalg.norm(projected-run[k],axis=1).max()))
+        for j in np.flatnonzero(~finite):
+            result[j][0][lens] = None
+            events[j][str(lens)] = dict(status=status[j],adjustment_long_px=None)
+    return result,events
+
+
+class TemporalResidualFilter:
+    """Filter confidence-weighted local offsets on the detail-attached pixel grid.
+
+    These are small residuals, not optical flow for advancing video content.
+    Alpha ownership stays geometric; neither filtering nor confidence fades it.
+    """
+    def __init__(self,alpha=.35,max_step=1.5):
+        if not 0 < alpha <= 1 or not np.isfinite(max_step) or max_step < 0:
+            raise ValueError('Invalid local temporal filter settings')
+        self.alpha,self.max_step = float(alpha),float(max_step)
+        self.previous = None
+
+    def reset(self):
+        self.previous = None
+
+    def update(self,correction):
+        effective = correction['flow']*correction['confidence'][:,:,None]
+        if self.previous is not None and self.previous.shape == effective.shape:
+            delta = self.alpha*(effective-self.previous)
+            if self.max_step:
+                length = np.linalg.norm(delta,axis=2,keepdims=True)
+                delta *= np.minimum(1.,self.max_step/np.maximum(length,1e-8))
+            effective = self.previous+delta
+        self.previous = effective.copy()
+        return dict(flow=effective.astype(np.float32),
+                    confidence=np.ones(effective.shape[:2],np.float32),scale=correction['scale'])
 
 
 class LocalRefiner:
