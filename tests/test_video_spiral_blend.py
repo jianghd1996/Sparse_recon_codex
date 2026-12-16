@@ -184,6 +184,15 @@ class VideoSpiralBlendTest(unittest.TestCase):
             timeline = json.loads((output/'timeline.json').read_text())
             self.assertEqual([r['source_frames'][0] for r in timeline],[0,1,2])
             self.assertEqual([r['detail_border_trim'] for r in timeline],[0.,.15,.15])
+            matches = [json.loads(line) for line in (output/'match_frames.jsonl').read_text().splitlines()]
+            self.assertEqual(len(matches),count)
+            self.assertEqual([row['frame'] for row in matches],[0,1,2])
+            self.assertEqual(matches[1]['close']['route'],'via_mid')
+            self.assertEqual(matches[1]['mid']['pair']['method'],'test')
+            self.assertLess(matches[1]['close']['stabilized']['max_corner_step_long_px'],1e-4)
+            self.assertIsNone(matches[0]['mid']['raw']['max_corner_step_long_px'])
+            self.assertEqual(len(matches[0]['close']['stabilized']['bbox_long_px']),4)
+
             for row in timeline:
                 self.assertEqual(row['zoom_progress'],0.)
                 np.testing.assert_array_equal(row['target_quad_in_long'],v.corners(hw))

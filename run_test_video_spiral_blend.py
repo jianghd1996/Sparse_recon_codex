@@ -14,6 +14,7 @@ from depth_anything_3.utils.video_spiral_blend import run_spiral_case
 if __name__ == '__main__':
     json_str = '''{
         "enable_zoom":false,
+        "print_frame_matches":true,
         "detail_border_trim":0.08,
         "fps":null,
         "frames_per_segment":null,

@@ -52,6 +52,18 @@ def zoom_quad(quads, progress):
     return interpolate_quad(quads[1],quads[2],(u-.5)*2)
 
 
+def footprint_summary(matrix,previous,source_hw):
+    """Diagnostic coordinates are native long pixels, not resized match pixels."""
+    if matrix is None:
+        return None
+    q = project_quad(np.asarray(matrix),source_hw)
+    prior = project_quad(np.asarray(previous),source_hw) if previous is not None else None
+    return dict(center_long_px=q.mean(0).tolist(),
+        bbox_long_px=[*q.min(0).tolist(),*q.max(0).tolist()],
+        area_long_px2=float(cv2.contourArea(q.astype(np.float32))),
+        max_corner_step_long_px=float(np.linalg.norm(q-prior,axis=1).max()) if prior is not None else None)
+
+
 class VideoReader:
     def __init__(self,path):
         self.path = Path(path)
@@ -282,7 +294,7 @@ def run_spiral_case(case_dir, settings=None):
                enable_zoom=True,detail_border_trim=0.,
                alignment_smoothing=1.5,alignment_max_step=.025,
                alignment_outlier_threshold=.08,alignment_max_gap=3,
-               local_temporal_alpha=.35,local_temporal_max_step=1.5)
+               local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False)
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -291,6 +303,7 @@ def run_spiral_case(case_dir, settings=None):
     output.mkdir(parents=True,exist_ok=True)
     preview = output/'preview';preview.mkdir(exist_ok=True)
     readers,writers = [],[]
+    frame_log = None
     records,timeline = [],[]
     report = dict(status='running',settings=cfg,phase_aligned=True,
                   motion=('source phase always increases; only zoom direction reverses' if cfg['enable_zoom']
@@ -383,7 +396,18 @@ def run_spiral_case(case_dir, settings=None):
             row['temporal_alignment'] = stats
             row['raw_view_quads'] = [q.tolist() for q in raw[1]]
             row['planned_view_quads'] = [q.tolist() for q in planned[1]]
+        for j,row in enumerate(records):
+            previous = records[j-1] if j else {}
+            row['footprints'] = {}
+            for lens in [1,2]:
+                row['footprints'][NAMES[lens]] = dict(
+                    raw=footprint_summary(row['raw_detail_to_long'][lens],
+                        previous.get('raw_detail_to_long',[None]*3)[lens],readers[lens].hw),
+                    stabilized=footprint_summary(row['detail_to_long'][lens],
+                        previous.get('detail_to_long',[None]*3)[lens],readers[lens].hw))
         report['alignment_seconds'] = time.perf_counter()-alignment_started
+        report['frame_match_log'] = str(output/'match_frames.jsonl')
+        frame_log = (output/'match_frames.jsonl').open('w',encoding='utf-8')
         refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
         local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
         for segment in range(segments):
@@ -426,6 +450,20 @@ def run_spiral_case(case_dir, settings=None):
                     source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
                     local_alignment=local_stats,temporal_alignment=records[j]['temporal_alignment'],
                     detail_border_trim=0. if active_blender is blender else cfg['detail_border_trim']))
+                # One structured line per rendered frame, flushed for live debugging.
+                row = records[j]
+                diagnostic = dict(case=case.name,frame=segment*count+j,segment=segment,
+                    phase=phase,source_frames=[r.index for r in readers],coverage=coverage,
+                    mid=dict(pair=row['mid'],**row['footprints']['mid'],
+                             temporal=row['temporal_alignment'].get('1'),local=local_stats.get('mid')),
+                    close=dict(route='direct' if row['close_direct'] is not None else 'via_mid',
+                               pair=row['close_direct'] if row['close_direct'] is not None else row['close_via_mid'],
+                               mid_to_long_pair=row['mid'],**row['footprints']['close'],
+                               temporal=row['temporal_alignment'].get('2'),local=local_stats.get('close')))
+                line = json.dumps(diagnostic,ensure_ascii=False,allow_nan=False)
+                frame_log.write(line+'\n');frame_log.flush()
+                if cfg['print_frame_matches']:
+                    print('[Lens match] '+line,flush=True)
                 if j in {0,count//2,count-1}:
                     prefix = ('in' if segment == 0 else 'out') if cfg['enable_zoom'] else 'long'
                     stem = f'{prefix}_{j:06d}'
@@ -454,6 +492,8 @@ def run_spiral_case(case_dir, settings=None):
         report.update(status='failed',error=str(error))
         raise
     finally:
+        if frame_log is not None:
+            frame_log.close()
         for writer in writers:
             writer.release()
         for reader in readers:

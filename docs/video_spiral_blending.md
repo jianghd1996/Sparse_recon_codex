@@ -213,3 +213,28 @@ if needed. It cannot fix incorrect but consistently wrong matches. Set smoothing
 step cap, outlier threshold and max gap to zero, and local alpha to 1 with local
 step cap zero, to recover independent frame alignment. Existing `trajectory_smoothing`
 continues to affect only the optional zoom framing, not the fixed-long canvas.
+
+
+## Per-frame matching logs
+
+The batch entry sets `print_frame_matches=true`. Every rendered frame prints one
+`[Lens match]` JSON line and always flushes the identical record (without prefix)
+to `<case>/spiral_blending/match_frames.jsonl`. Set the flag false to silence
+console lines while keeping the file. Capture the entire console with:
+
+```bash
+python -u run_test_video_spiral_blend.py 2>&1 | tee video_blend_debug.log
+```
+
+Each record contains zero-based output/source frames, phase, case, direct vs
+via-mid close matching route, each pair's method/inliers/matches/median and p95
+reprojection errors (in the matching base's resized pixels), raw/stabilized
+footprint center/bounds/area and maximum corner movement (native long pixels),
+temporal rejection/interpolation/adjustment, local flow reliability/shift/error
+and filter settings. Unavailable measurements are null, not zero. Close via-mid
+also includes the mid-to-long pair quality: its displayed pair reprojection error
+is close-to-mid and is **not** an end-to-end close-to-long error.
+
+Send `match_frames.jsonl` for quick analysis, preferably together with
+`alignment.json` and `timeline.json` for matrices and render settings. The JSONL
+is flushed frame by frame so a partially completed render is still diagnosable.
