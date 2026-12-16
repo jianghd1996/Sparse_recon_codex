@@ -18,7 +18,7 @@ if __name__ == '__main__':
         "zoom_blend_start_coverage":0.2,
         "zoom_blend_full_coverage":0.95,
         "zoom_alpha_max_step":0.04,
-        "print_frame_matches":true,
+        "print_frame_matches":false,
         "detail_border_trim":0.08,
         "border_trim_transition_frames":8,
         "fps":null,
