@@ -79,6 +79,8 @@ def format_match_summary(row):
             status += '/'+state
         if name == 'close':
             status += '/'+lens['route']
+            if pair.get('model'):
+                status += '/'+('sim' if pair['model']=='similarity' else 'H')
         detail = (f"{name}={status} n={pair.get('inliers','-')}/{pair.get('matches','-')} "
                   f"err={number(pair.get('median_error_px'))} "
                   f"step={number(raw.get('max_corner_step_long_px'))}->{number(stable.get('max_corner_step_long_px'))}")
@@ -124,11 +126,14 @@ class VideoReader:
 
 
 class PairAligner:
-    """Detail->base homography from SIFT keyframes and forward/backward LK tracks."""
-    def __init__(self,match_interval=8,max_side=960,max_hold=3):
+    """Detail->base transform from SIFT keyframes and forward/backward LK tracks."""
+    def __init__(self,match_interval=8,max_side=960,max_hold=3,model="homography"):
         self.interval,self.max_side,self.max_hold = int(match_interval),int(max_side),int(max_hold)
         if self.interval < 1 or self.max_side < 32 or self.max_hold < 0:
             raise ValueError('Invalid alignment parameters')
+        if model not in {'homography','similarity'}:
+            raise ValueError(f'Unknown alignment model: {model}')
+        self.model = model
         self.sift = cv2.SIFT_create(nfeatures=5000)
         self.h = None
         self.points = None
@@ -147,16 +152,31 @@ class PairAligner:
         if len(pb) < 12:
             raise ValueError(f'Only {len(pb)} correspondences')
         cv2.setRNGSeed(43)
-        h,mask = cv2.findHomography(pd,pb,cv2.RANSAC,3.,maxIters=3000,confidence=.995)
-        if h is None or mask is None:
-            raise ValueError('Homography fitting failed')
+        if self.model == 'similarity':
+            # Use a shared isotropic coordinate scale so resize rounding cannot
+            # introduce anisotropic scaling into the native-pixel transform.
+            scale = float(np.sqrt(sb[0,0]*sb[1,1]))
+            norm = np.diag([scale,scale,1.])
+            base_pts = pb*(scale/np.diag(sb)[:2])
+            detail_pts = pd*(scale/np.diag(sd)[:2])
+            affine,mask = cv2.estimateAffinePartial2D(detail_pts,base_pts,
+                method=cv2.RANSAC,ransacReprojThreshold=3.,maxIters=3000,
+                confidence=.995,refineIters=10)
+            if affine is None or mask is None:
+                raise ValueError('Similarity fitting failed')
+            native = np.linalg.inv(norm)@np.vstack([affine,[0.,0.,1.]])@norm
+            h = sb@native@np.linalg.inv(sd)
+        else:
+            h,mask = cv2.findHomography(pd,pb,cv2.RANSAC,3.,maxIters=3000,confidence=.995)
+            if h is None or mask is None:
+                raise ValueError('Homography fitting failed')
+            native = np.linalg.inv(sb)@h@sd
         keep = mask.ravel().astype(bool)
         if keep.sum() < 12 or keep.mean() < .35:
             raise ValueError(f'Unreliable fit: {keep.sum()}/{len(pb)} inliers')
         area = cv2.contourArea(cv2.convexHull(pd[keep].astype(np.float32)))
         if area < .005*(detail_hw[0]*sd[1,1])*(detail_hw[1]*sd[0,0]):
             raise ValueError('Correspondences cover too little of the detail image')
-        native = np.linalg.inv(sb)@h@sd
         native /= native[2,2]
         quad = project_quad(native,detail_hw)
         if cv2.contourArea(quad.astype(np.float32)) > 1.25*base_hw[0]*base_hw[1]:
@@ -164,7 +184,7 @@ class PairAligner:
         projected = cv2.perspectiveTransform(pd[keep].reshape(-1,1,2).astype(np.float64),h).reshape(-1,2)
         errors = np.linalg.norm(projected-pb[keep],axis=1)
         return native,(pb[keep].astype(np.float32),pd[keep].astype(np.float32)),dict(
-            matches=len(pb),inliers=int(keep.sum()),median_error_px=float(np.median(errors)),
+            model=self.model,matches=len(pb),inliers=int(keep.sum()),median_error_px=float(np.median(errors)),
             p95_error_px=float(np.percentile(errors,95)),error_space='matching base pixels')
 
     def estimate(self,gb,gd,sb,sd,base_hw,detail_hw):
@@ -243,8 +263,8 @@ class PairAligner:
         self.points = None
         self.age += 1
         if self.h is not None and self.age <= self.max_hold:
-            return self.h.copy(),dict(method='held',held_frames=self.age,errors=errors)
-        return None,dict(method='unavailable',held_frames=self.age,errors=errors)
+            return self.h.copy(),dict(method='held',model=self.model,held_frames=self.age,errors=errors)
+        return None,dict(method='unavailable',model=self.model,held_frames=self.age,errors=errors)
 
 
 class FrameBlender:
@@ -319,7 +339,8 @@ def run_spiral_case(case_dir, settings=None):
                enable_zoom=True,detail_border_trim=0.,
                alignment_smoothing=1.5,alignment_max_step=.025,
                alignment_outlier_threshold=.08,alignment_max_gap=3,
-               local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False)
+               local_temporal_alpha=.35,local_temporal_max_step=1.5,print_frame_matches=False,
+               close_alignment_model="similarity")
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -368,7 +389,8 @@ def run_spiral_case(case_dir, settings=None):
             writers.append(writer)
             if not writer.isOpened():
                 raise RuntimeError(f'Cannot open output video {path}')
-        aligners = [PairAligner(cfg['match_interval'],cfg['match_max_side'],cfg['max_hold_frames']) for _ in range(3)]
+        aligners = [PairAligner(cfg['match_interval'],cfg['match_max_side'],cfg['max_hold_frames'],model)
+                    for model in ['homography',cfg['close_alignment_model'],cfg['close_alignment_model']]]
         for pattern in ['in_*.png','out_*.png','long_*.png','align_*.png']:
             for path in preview.glob(pattern):
                 path.unlink()

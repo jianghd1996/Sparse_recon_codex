@@ -245,3 +245,17 @@ long pixels. First-frame/missing measurements display `-`. Abnormal temporal
 status and a short failure reason appear when relevant. Close's `via_mid` error
 is measured in the resized mid image; it is not directly comparable to mid's error.
 The JSONL still retains centers/bounds, local flow metrics and full failure text.
+
+
+## Constrained close matching
+
+The default `close_alignment_model="similarity"` uses RANSAC partial affine
+fitting (translation, rotation, uniform scale) for close-to-mid and its
+close-to-long fallback. Mid-to-long still uses the original homography. The
+close-to-mid transform is estimated in native pixel coordinates with shared
+isotropic scaling; compose `H_mid_to_long @ S_close_to_mid` before applying
+existing temporal stabilization and local residual flow. The final composed warp
+can still be projective because mid-to-long is a homography. First-frame
+anchoring, alpha ownership and border trimming are unchanged. Set
+`close_alignment_model="homography"` for the previous experiment. Console close
+status includes `/sim` or `/H`; full pair diagnostics record the model.

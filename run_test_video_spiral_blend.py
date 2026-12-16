@@ -20,6 +20,7 @@ if __name__ == '__main__':
         "frames_per_segment":null,
         "feather_fraction":0.08,
         "match_interval":1,
+        "close_alignment_model":"similarity",
         "match_max_side":960,
         "max_hold_frames":1,
         "local_alignment":true,

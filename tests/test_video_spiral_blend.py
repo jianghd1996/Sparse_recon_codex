@@ -96,6 +96,27 @@ class VideoSpiralBlendTest(unittest.TestCase):
         self.assertEqual(stats['method'],'tracked')
         np.testing.assert_allclose(v.project_quad(actual,hw),v.project_quad(expected,hw),atol=2.)
 
+    def test_similarity_robust_fit_in_native_coordinates(self):
+        rng = np.random.default_rng(43)
+        base_hw,detail_hw = (360,641),(241,427)
+        # Real resize rounding differs across the two axes and source sizes.
+        sb = np.diag([320/641,180/360,1.])
+        sd = np.diag([320/427,181/241,1.])
+        theta = .07
+        expected = np.array([[.63*np.cos(theta),-.63*np.sin(theta),180.],
+                             [.63*np.sin(theta),.63*np.cos(theta),90.],[0,0,1.]])
+        native = rng.uniform([0,0],[426,240],size=(90,2))
+        base = native@expected[:2,:2].T+expected[:2,2]
+        base[:20] = rng.uniform([0,0],[640,359],size=(20,2))
+        pb = (base*np.diag(sb)[:2]).astype(np.float32)
+        pd = (native*np.diag(sd)[:2]).astype(np.float32)
+        aligner = v.PairAligner(model='similarity')
+        actual,_,stats = aligner.fit(pb,pd,sb,sd,base_hw,detail_hw)
+        np.testing.assert_allclose(actual,expected,atol=1e-4)
+        np.testing.assert_allclose(actual[:2,:2].T@actual[:2,:2],np.eye(2)*.63**2,atol=1e-6)
+        self.assertEqual(stats['model'],'similarity')
+        self.assertEqual(stats['inliers'],70)
+
     def test_alignment_hold_is_bounded_and_never_invents_initial_mapping(self):
         aligner = v.PairAligner(max_hold=2,max_side=64)
         images = np.zeros((32,40,3),np.uint8)
