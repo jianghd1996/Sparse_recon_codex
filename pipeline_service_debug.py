@@ -169,7 +169,7 @@ class SparseRecon:
                 "config_path": os.path.join(cur_py_path, "VideoX-Fun/config/wan2.2/wan_civitai_5b.yaml"),
                 "model_name": os.path.join(cur_py_path, "Cloud_Models/Wan2.2-Fun-5B-Control/"),
                 "transformer_path": None,
-                "lora_path": os.path.join(cur_py_path, "Cloud_Models/lora_ckpts/mask-cnn-6500.safetensors"),
+                "lora_path": os.path.join(cur_py_path, "Cloud_Models/lora_ckpts/control-mask-gt-endpoints.safetensors"),
                 "lora_weight": getattr(self.args, "video_lora_weight", 1.0),
                 "lora_alpha": getattr(self.args, "video_lora_alpha", 32),
                 "num_inference_steps": self.args.gen_vid_infer_step,
@@ -789,3 +789,4 @@ class SparseRecon:
             self.offload_B_future.result()
 
         return export_dir
+

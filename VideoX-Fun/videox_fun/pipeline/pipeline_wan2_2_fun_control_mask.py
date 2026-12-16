@@ -1,4 +1,4 @@
-"""Mask CNN Control with native VAE and the existing first/last diffusion loop."""
+"""Direct coverage conditioning with whole-video native VAE GT endpoints."""
 
 import torch
 from einops import rearrange
@@ -20,6 +20,20 @@ class Wan2_2FunControlPipeline_infer(StandardWanVaeCodec, _ControlPipeline):
             raise ValueError("Expected control RGB and a [B,1,F,H,W] coverage mask")
         if control_mask.shape[0] != control.shape[0] or control_mask.shape[2] != control.shape[2]:
             raise ValueError("RGB and coverage mask must have the same batch and frame count")
+        video = kwargs.get("video")
+        mask_video = kwargs.get("mask_video")
+        if (video is None or mask_video is None or video.ndim != 5
+                or video.shape != control.shape
+                or mask_video.shape != (video.shape[0], 1, *video.shape[2:])):
+            raise ValueError("GT endpoint video/mask must align with control [B,3,F,H,W]")
+        if kwargs.get("ref_image") is not None or kwargs.get("start_image") is not None:
+            raise ValueError("Endpoint experiment requires video+mask, without extra image branches")
+        if kwargs.get("control_camera_video") is not None:
+            raise ValueError("Endpoint experiment requires direct RGB control")
+        if (torch.any(mask_video[:, :, :1] != 0)
+                or torch.any(mask_video[:, :, -1:] != 0)
+                or torch.any(mask_video[:, :, 1:-1] != 255)):
+            raise ValueError("GT mask must keep exactly the first and last frames known")
         transformer = self.transformer
         if getattr(transformer, "_control_mask_video", None) is not None:
             raise RuntimeError("Concurrent calls to the persistent mask pipeline are not supported")
@@ -63,3 +77,4 @@ class Wan2_2FunControlPipeline_infer(StandardWanVaeCodec, _ControlPipeline):
             1 - mask_for_latent, masked_video_latents, True,
         ).to(device=device, dtype=weight_dtype)
         return mask_condition, masked_video_latents, mask_latents
+

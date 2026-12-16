@@ -1,4 +1,4 @@
-"""Wan Control-mask CNN + LoRA inference, using the original BF16 base model."""
+"""Direct control + coverage mask + GT endpoint LoRA inference."""
 
 import os
 import sys
@@ -22,7 +22,7 @@ from videox_fun.models.wan_vae3_8 import AutoencoderKLWan3_8
 from videox_fun.pipeline.pipeline_wan2_2_fun_control_mask import Wan2_2FunControlPipeline_infer
 from videox_fun.models.control_mask_adapter import install_control_mask_adapter, load_control_mask_checkpoint
 from videox_fun.utils.utils import (
-    filter_kwargs, get_image_latent, get_inpaint_video_latent,
+    filter_kwargs, get_inpaint_video_latent,
     make_save_videos_grid, _write_video_opencv,
     save_selected_images_from_video_tensor,
 )
@@ -81,14 +81,13 @@ class Wan_5b:
         )
         lora_path = getattr(args, "lora_path", None)
         if not lora_path or not os.path.isfile(lora_path):
-            raise FileNotFoundError(f"Provide the mask CNN + LoRA checkpoint: {lora_path}")
+            raise FileNotFoundError(f"Provide the GT-endpoint LoRA checkpoint: {lora_path}")
         pipeline = load_control_mask_checkpoint(
             pipeline, lora_path, getattr(args, "lora_weight", 1.0),
             lora_alpha=getattr(args, "lora_alpha", 32),
         )
-        self.uses_reference = bool(transformer.config.get("add_ref_conv", False))
-        if not self.uses_reference:
-            logger.info("Base model has no ref_conv; first/last image conditions remain enabled")
+        # Match endpoint-only training: no ref_conv token prefix.
+        self.uses_reference = False
         if model_offload:
             pipeline.enable_model_cpu_offload(device=self.device)
         else:
@@ -99,7 +98,7 @@ class Wan_5b:
         self.boundary = config["transformer_additional_kwargs"].get("boundary", 0.875)
         self.shift = 5.0
         logger.info(
-            f"Mask CNN Control ready on {self.device}: BF16, full attention, native Wan2.2 VAE, "
+            f"Direct coverage Control ready on {self.device}: BF16, full attention, native Wan2.2 VAE, "
             f"LoRA={lora_path}, weight={getattr(args, 'lora_weight', 1.0)}, "
             f"model offload={model_offload}, VAE offload={self.offload_vae}"
         )
@@ -121,7 +120,6 @@ class Wan_5b:
         mask = torch.full((1, 1, frames, height, width), 255, dtype=self.weight_dtype)
         mask[:, :, 0] = 0
         mask[:, :, -1] = 0
-        ref_image = control[:, :, -1:].contiguous()
 
         self.pipeline(
             prompt=None,
@@ -139,7 +137,7 @@ class Wan_5b:
             mask_cache_video=mask,
             control_video=control,
             control_mask=torch.ones_like(mask),
-            ref_image=ref_image if self.uses_reference else None,
+            ref_image=None,
             boundary=self.boundary,
             shift=self.shift,
             low_vram=self.low_vram,
@@ -237,7 +235,7 @@ class Wan_5b:
             assigned = list(range(args.rank, len(args.index), args.num_gpus))
             for segment_ids in group_video_segments(assigned, args.index, video_length, self.video_batch_size):
                 st_T = time.perf_counter()
-                inpaint_videos, reference_images, control_videos, control_masks = [], [], [], []
+                inpaint_videos, control_videos, control_masks = [], [], []
                 for segment_id in segment_ids:
                     logger.info(f"gen vid: {segment_id + 1}/{len(args.index)}")
                     start_frame = segment_id * video_length
@@ -248,27 +246,27 @@ class Wan_5b:
                         coverage_masks[:, :, start_frame:start_frame + video_length].contiguous()
                     )
                     images = [os.path.join(args.image_path, img_lst[x[0]]) for x in args.index[segment_id]]
-                    frame_ids = [x[1] for x in args.index[segment_id]]
+                    # Encode the complete video with exactly the first/last images.
+                    # Interior reference slots must not leak extra GT appearance.
+                    endpoint_images = [images[0], images[-1]]
+                    frame_ids = [0, video_length - 1]
                     video, inpaint_mask, _ = get_inpaint_video_latent(
-                        images, frame_ids, video_length=video_length, sample_size=sample_size,
+                        endpoint_images, frame_ids, video_length=video_length, sample_size=sample_size,
                     )
                     inpaint_videos.append(video)
-                    reference_images.append(get_image_latent(images[-1], sample_size=sample_size))
                 logger.info(f"load control video time: {time.perf_counter() - st_T:.3f}s")
 
                 batch_size = len(segment_ids)
                 if batch_size == 2:
                     input_video = torch.cat(control_videos)
                     inpaint_video = torch.cat(inpaint_videos)
-                    ref_image = torch.cat(reference_images)
                     control_mask = torch.cat(control_masks)
                     inpaint_mask = mask_video
                 else:
                     input_video = control_videos[0]
                     inpaint_video = inpaint_videos[0]
-                    ref_image = reference_images[0]
                     control_mask = control_masks[0]
-                del control_videos, inpaint_videos, reference_images, control_masks, video, _
+                del control_videos, inpaint_videos, control_masks, video, _
 
                 st_T = time.perf_counter()
                 samples = pipeline(
@@ -288,7 +286,7 @@ class Wan_5b:
                     control_video=input_video,
                     control_mask=control_mask,
                     control_camera_video=control_camera_video,
-                    ref_image=ref_image if self.uses_reference else None,
+                    ref_image=None,
                     boundary=boundary,
                     shift=shift,
                     low_vram=self.low_vram,
@@ -297,7 +295,7 @@ class Wan_5b:
                 ).videos
                 logger.info(f"infer_time: {time.perf_counter() - st_T:.3f}s "
                             f"(batch={batch_size}, segments={[i + 1 for i in segment_ids]})")
-                del input_video, inpaint_video, inpaint_mask, ref_image, control_mask
+                del input_video, inpaint_video, inpaint_mask, control_mask
 
                 os.makedirs(save_path, exist_ok=True)
                 for position, segment_id in enumerate(segment_ids):
@@ -325,4 +323,5 @@ class Wan_5b:
                     del sample
                 del samples
                 release_free_host_memory()
+
 

@@ -1,81 +1,69 @@
-# Control-mask CNN video generation
+# Direct control coverage + GT endpoint inference
 
-Branch: `experiment/video-control-mask`, based on `experiment/video-dit-batch2`.
-The original trajectory planner, LivePhoto stage and reconstruction stages remain.
+Branch: `experiment/video-control-mask`. This version matches the training
+convention in VideoX-Fun `experiment/control-mask-gt-endpoints`.
 
 ## Models
 
-- Base: `Cloud_Models/Wan2.2-Fun-5B-Control/`
-- Combined CNN + LoRA: `Cloud_Models/lora_ckpts/mask-cnn-6500.safetensors`
+- BF16 base model: `Cloud_Models/Wan2.2-Fun-5B-Control/`
+- Pure LoRA: `Cloud_Models/lora_ckpts/control-mask-gt-endpoints.safetensors`
 - Prompt embeddings: `Cloud_Models/Wan2.2-Fun-5B-Control/prompt.pt`
 
-Video generation uses the original BF16 Control transformer, full attention and
-native Wan2.2 VAE. It does not load the old SLA/INT8 checkpoint or LightVAE for
-this stage. LivePhoto retains its original predictor and model configuration.
-The first implementation requires `video_batch_size=1`; separate workers still
-process separate video segments on multiple GPUs.
-
-`run_test_service.py` uses 8 inference steps. Existing CPU/VAE offload and debug
-switches continue to apply. Optional JSON settings:
+Place the new endpoint-training LoRA at the configured path, or update
+`pipeline_service_debug.py` to the actual checkpoint filename. Old CNN+LoRA
+checkpoints are rejected before any weight merge. LoRA rank/alpha scaling
+continues to use alpha=32 as fallback; explicit saved alpha takes precedence.
+Optional JSON settings remain:
 
 ```json
 {"video_lora_weight": 1.0, "video_lora_alpha": 32}
 ```
 
-The training launcher uses PEFT rank 64 / alpha 32. PEFT A/B checkpoint tensors
-usually omit alpha, so this loader applies `alpha/rank` explicitly. An alpha
-stored in the checkpoint takes precedence. CNN parameters are loaded strictly
-and are never multiplied by the LoRA weight. Unsupported keys, missing CNN
-parameters and incompatible LoRA pairs raise errors instead of being skipped.
+## Conditioning
 
-## Masks
+The exact patch-embedding input order is:
 
-Masks come from the same Gaussian rasterization as the control RGB frames,
-using the uploaded renderer's alpha/depth filter. Fully uncovered zero-alpha
-pixels are always missing, including pixels with depth zero. A real black
-surface with valid coverage remains known. Alpha is a coverage heuristic, not
-a correctness label for the generated geometry.
+`noise48 + original-control48 + coverage-mask4 + GT-endpoint-latents48 = 148`
 
-Masks remain single-channel uint8 in shared CPU memory: 0 = missing, 255 = known.
-Their frame order and segment boundaries match RGB exactly. CNN input packing
-repeats the first frame four times, packs four temporal channels, and resizes
-to the control latent grid, matching training. Coverage is used only inside
-the CNN: `control48 + coverage4 -> encoded-control48`.
-The resulting DiT patch-embedding layout is:
+Control features pass through directly. No CNN adapter is created or applied.
+Coverage occupies the former GT-availability mask slot, matching this experiment's
+training. It is never concatenated as an extra four channels.
 
-`noise48 + encoded-control48 + GT-availability-mask4 + endpoint-latents48 = 148`
+The coverage mask comes from the same DA3 rasterization and frame sequence as
+the control RGB video. White/255 is covered, black/0 is missing; actual black RGB
+surfaces remain covered. Packing repeats the first frame four times, groups
+frames into four channels and resizes to the native VAE latent grid.
 
-The GT-availability mask describes where input images are provided, whereas the
-coverage mask describes known/missing geometry pixels in each rendered frame.
-These signals are independent. All four GT-mask channels and all 48 endpoint
-latent channels are preserved. The existing endpoint blending remains enabled.
-If the installed backbone already has the corrected upstream CNN forward, it
-receives 104 conditioning channels internally and consumes the four coverage
-channels before patch embedding; the patch input is still 148, never 152.
-No RGB black-pixel fallback is used.
+Each segment uses its assigned first and last source images at frame 0 and
+frame F-1. The normalized RGB condition keeps these two frames and zeros all
+interior frames. The native Wan VAE encodes this complete video with posterior
+`mode()`; endpoints are not encoded separately and then tiled into latent
+positions. The temporary GT mask still controls image masking and the existing
+first-frame diffusion anchor, but its four packed channels are replaced with
+coverage before the transformer consumes them.
 
-Use weights retrained after the training mask-layout fix. The old 6500 checkpoint
-was trained with different explicit-mask semantics, despite having matching
-tensor shapes. Replace the file at the configured path when the new weights
-are ready. This inference change alone cannot correct the old learned weights.
+No additional `ref_image` token prefix enters the transformer. The native VAE,
+full attention, worker segmentation, CPU/VAE offload settings, trajectory
+planning and reconstruction stages continue to use the existing service flow.
+`video_batch_size=1` is still required; GPU workers run separate segments.
 
-With `debug=true`, inspect:
+## Run
+
+Use the existing `run_test_service.py` entry point (8 inference steps).
+For fresh inputs, run DA3 and video generation together so RGB, masks and the
+trajectory plan align. With `debug=true`, inspect:
 
 - `3dgs_render/gs_render.mp4`
 - `3dgs_render/gs_render_mask.mp4`
-- `gen_video/result.mp4` and the per-segment generated videos
+- `gen_video/result.mp4`
 
-Enable `run_DA3=true` and `run_gen_video=true` for the first test so RGB, masks,
-poses and sampling all use a fresh common trajectory plan. Keep original input
-images in `image/`. Run with the same service entry point as before.
-
-## Validation
-
-Run CPU weight/layout checks with:
+CPU checks:
 
 ```bash
 python tests/test_control_mask_adapter.py
 ```
 
-These tests do not need diffusion weights or a GPU. Full checkpoint inference
-and CUDA rasterization must be verified on the target server.
+They check coverage packing/CFG, exact 148-channel layout, unchanged control
+and GT latents, disabled reference prefix, whole-video masked VAE inputs, and
+pure-LoRA alpha scaling. Full diffusion and CUDA rasterization require the
+target model weights and GPU server.

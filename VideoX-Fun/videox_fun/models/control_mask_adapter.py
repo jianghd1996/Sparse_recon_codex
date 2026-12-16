@@ -1,44 +1,13 @@
-"""Control-mask CNN and conditioning layout from control-mask-cnn-adapter.
+"""Direct control48 + coverage4 + whole-video GT endpoints48 conditioning.
 
-The base transformer stays unmodified on disk. Its forward is wrapped before
-Accelerate installs offload hooks, so the CNN moves with the complete DiT.
+The legacy install/load function names are kept for predictor imports. No CNN
+is created, loaded or applied in this experiment.
 """
 
 import types
 
 import torch
-from torch import nn
 from torch.nn import functional as F
-
-
-class ControlMaskAdapter(nn.Module):
-    def __init__(self, control_channels=48, mask_channels=4, hidden_channels=192):
-        super().__init__()
-        self.conv1 = nn.Sequential(
-            nn.Conv3d(control_channels + mask_channels, hidden_channels,
-                      kernel_size=(1, 3, 3), padding=(0, 1, 1)),
-            nn.GroupNorm(24, hidden_channels), nn.SiLU(),
-        )
-        self.conv2 = nn.Sequential(
-            nn.Conv3d(hidden_channels, hidden_channels,
-                      kernel_size=(1, 3, 3), padding=(0, 1, 1)),
-            nn.GroupNorm(24, hidden_channels), nn.SiLU(),
-        )
-        self.conv3 = nn.Sequential(
-            nn.Conv3d(hidden_channels, 96, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
-            nn.GroupNorm(12, 96), nn.SiLU(),
-        )
-        self.conv4 = nn.Sequential(
-            nn.Conv3d(96, 96, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
-            nn.GroupNorm(12, 96), nn.SiLU(),
-        )
-        self.conv5 = nn.Conv3d(96, control_channels, kernel_size=(1, 1, 1))
-
-    def forward(self, control_and_mask):
-        x1 = self.conv1(control_and_mask)
-        x2 = self.conv2(x1) + x1
-        x3 = self.conv3(x2)
-        return self.conv5(self.conv4(x3) + x3)
 
 
 def pack_control_mask(mask, latent):
@@ -75,42 +44,32 @@ def pack_control_mask(mask, latent):
 
 
 def install_control_mask_adapter(transformer):
-    """Fuse coverage into control features while preserving the GT-mask slot."""
+    """Replace GT availability4 with coverage4, leaving control48 and GT48 intact."""
     if getattr(transformer, "_control_mask_installed", False):
         return
     channels = transformer.out_dim
-    if channels != 48 or transformer.patch_embedding.in_channels != 3 * channels + 4:
-        raise ValueError("Mask CNN requires the original Wan2.2 5B Control 148-channel backbone")
-    has_native_adapter = hasattr(transformer, "control_mask_adapter")
-    if not has_native_adapter:
-        weight = transformer.patch_embedding.weight
-        transformer.control_mask_adapter = ControlMaskAdapter(channels).to(weight)
-    transformer.control_mask_adapter.eval().requires_grad_(False)
+    if channels != 48 or transformer.patch_embedding.in_channels != 148:
+        raise ValueError("Direct mask conditioning requires Wan2.2 5B Control (148 channels)")
     original_forward = transformer.forward
 
     def forward_with_control_mask(self, *args, **kwargs):
         y = kwargs.get("y")
         mask_video = getattr(self, "_control_mask_video", None)
         if mask_video is None or not isinstance(y, torch.Tensor):
-            raise ValueError("Mask Control forward requires a coverage mask and tensor conditioning")
-        if y.ndim != 5 or y.shape[1] != 2 * channels + 4:
-            raise ValueError(f"Expected control48 + endpoint-mask4 + endpoint-latents48, got {y.shape}")
-        control = y[:, :channels]
+            raise ValueError("Mask Control forward requires coverage and tensor conditioning")
+        if y.ndim != 5 or y.shape[1] != 100:
+            raise ValueError(f"Expected control48 + GT availability4 + GT endpoints48, got {y.shape}")
+        control = y[:, :48]
         key = (tuple(control.shape), control.device, control.dtype)
         cache = getattr(self, "_control_mask_cache", None)
         if cache is None or cache[0] != key:
             self._control_mask_cache = (key, pack_control_mask(mask_video, control))
         packed = self._control_mask_cache[1]
-        # Coverage belongs only to the CNN. The original four GT-availability
-        # channels and 48 GT-condition channels must remain unchanged.
-        gt_condition = y[:, channels:]
-        if has_native_adapter:
-            # Fixed upstream forward consumes control48 + coverage4 + GT-mask4
-            # + GT48 (104), then removes coverage4 before patch embedding.
-            kwargs["y"] = torch.cat([control, packed, gt_condition], dim=1)
-        else:
-            control = self.control_mask_adapter(torch.cat([control, packed], dim=1))
-            kwargs["y"] = torch.cat([control, gt_condition], dim=1)
+        # Latest training convention: replace the mask slot; never transform
+        # control features or append another four channels.
+        kwargs["y"] = torch.cat([control, packed, y[:, 52:]], dim=1)
+        # Endpoint-only training has no additional reference-image token prefix.
+        kwargs["full_ref"] = None
         return original_forward(*args, **kwargs)
 
     transformer.forward = types.MethodType(forward_with_control_mask, transformer)
@@ -120,16 +79,18 @@ def install_control_mask_adapter(transformer):
 
 
 def load_control_mask_checkpoint(pipeline, path, multiplier=1.0, lora_alpha=32):
-    """Load complete CNN weights strictly, and merge only the LoRA tensors."""
+    """Merge pure LoRA weights from experiment/control-mask-gt-endpoints."""
     from safetensors.torch import load_file
 
     state = load_file(path, device="cpu")
-    prefix = "control_mask_adapter."
-    cnn = {key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)}
-    lora = {key: value for key, value in state.items() if not key.startswith(prefix)}
-    if not cnn or not any("lora_" in key for key in lora):
-        raise ValueError("Checkpoint must contain both control_mask_adapter.* and LoRA weights")
-    pipeline.transformer.control_mask_adapter.load_state_dict(cnn, strict=True)
+    if any("control_mask_adapter." in key for key in state):
+        raise ValueError(
+            "CNN+LoRA checkpoint is incompatible with direct coverage conditioning; "
+            "use LoRA from VideoX-Fun experiment/control-mask-gt-endpoints"
+        )
+    lora = state
+    if not any("lora_" in key for key in lora):
+        raise ValueError("Checkpoint must contain endpoint-experiment LoRA weights")
     # PEFT's saved A/B tensors omit lora_alpha. The training launcher uses
     # alpha=32 / rank=64; without that factor the update would be doubled.
     groups = {}
@@ -165,3 +126,4 @@ def load_control_mask_checkpoint(pipeline, path, multiplier=1.0, lora_alpha=32):
             weight = layer.weight
             weight.copy_((weight.float() + multiplier * scale * delta.to(weight.device)).to(weight.dtype))
     return pipeline
+
