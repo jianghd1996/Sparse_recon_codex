@@ -40,36 +40,53 @@ legs share that endpoint, while source orbital phase keeps progressing.
 
 1. Estimate mid -> long and close -> mid homographies from same-phase frames.
    Prefer composing them for close -> long; use direct close -> long matching as
-   a fallback. No prior camera statistics, DA3, neural models, or GPU are required.
-2. Use mutual SIFT + RANSAC at keyframes. Center-crop retries handle wide/tele
-   scale differences. Track feature correspondences in both videos between
-   keyframes with forward/backward Lucas-Kanade checks.
-3. Interpolate the wide/mid/close view footprints in the long frame. Interpolate
-   footprint center and log size to obtain the current output field of view.
+   a fallback. No prior camera statistics, DA3, or learned models are required. The entry defaults
+   to GPU composition; an explicit CPU mode is also available.
+2. By default, use fresh mutual SIFT + RANSAC at **every phase**, with center-crop
+   retries for wide/tele scale differences. LK tracking is a fallback; increasing
+   `match_interval` above 1 trades speed for less frequent fresh matching. Failed
+   transforms are held for at most one frame by default.
+3. Estimate the complete cycle before rendering. Temporally smooth only the
+   planned lens footprints, then interpolate center/log size for the output field
+   of view. **Raw per-frame homographies still align the image pixels**; they are
+   not replaced by smoothed transforms that would reintroduce spatial misalignment.
 4. Warp native frames into that field and composite long -> mid -> close in linear
    RGB using premultiplied, feathered masks. Mip downsampling reduces aliasing.
    Exposure and color adjustment remain off.
+5. Correct local residual misalignment after the homography. Warp the wide frame
+   into each detail view and estimate forward/backward DIS flow (Farneback if DIS
+   is unavailable). Sample original detail pixels through the residual mapping.
+   Reject large or inconsistent flows and reduce detail alpha in unreliable areas.
+   This handles small local geometry/position fluctuations without changing phase.
 
-A mapping may be held for up to three failed phases; after that the corresponding
+A mapping may be held for up to one failed phase; after that the corresponding
 image layer is disabled rather than using a fabricated alignment. The latest
 valid geometry still defines the zoom field, while wider layers fill the image.
 Failure to obtain any close mapping at the first phase fails the case with a report.
 The second cycle reuses the first cycle's phase-specific transforms to avoid
 independent alignment jitter between the zoom-in and zoom-out legs.
 
-This is a global 2D alignment baseline. Independently generated SHARP videos can
-have different local geometry/parallax, which a single homography cannot fully
-remove. Alignment quality and seam artifacts must be inspected on the actual
-server videos; phase alignment alone does not guarantee spatial correspondence.
+This combines global and local 2D alignment. Independently generated SHARP videos
+can still disagree at large occlusions, changing geometry, or missing content;
+flow cannot guarantee correction of these cases. Inspect the actual server
+videos and reliability previews. Phase alignment alone is not spatial alignment.
 
 ## Configuration
 
 - `fps: null`: use long.mp4 FPS.
 - `frames_per_segment: null`: preserve long.mp4 duration at the output FPS.
 - `feather_fraction: 0.08`: source-frame boundary transition width.
-- `match_interval: 8`: SIFT keyframe interval (LK tracking between keyframes).
+- `match_interval: 1`: fresh SIFT interval; 1 matches every frame, larger values use LK between keyframes.
 - `match_max_side: 960`: largest dimension for matching/tracking images.
-- `max_hold_frames: 3`: maximum duration for reusing a failed alignment.
+- `max_hold_frames: 1`: maximum duration for reusing a failed alignment.
+- `local_alignment: true`: enable dense residual flow and reliability masks.
+- `flow_max_side: 640`: residual flow working resolution, preserving aspect ratio.
+- `flow_fb_threshold: 1.5`: forward/backward consistency threshold in working pixels.
+- `flow_max_shift: 24.0`: maximum residual displacement in working pixels.
+- `trajectory_smoothing: 2.0`: Gaussian sigma in phase frames for planned footprints;
+  0 disables framing smoothing. It never smooths away pixel-alignment corrections.
+- `blend_device: "cuda:0"` in the batch entry: PyTorch GPU composition.
+  Set `"cpu"` to use the previous OpenCV composition path.
 
 The fixed output canvas preserves long's aspect ratio and is capped at 1080p and
 all input native sizes. MP4 requires even dimensions; odd dimensions are padded
@@ -84,10 +101,35 @@ Inside `<case>/spiral_blending/`:
 - `spiral_roundtrip.mp4`: concatenation of both legs.
 - `preview/in_*.png`, `out_*.png`: lossless start/middle/end preview images.
 - `preview/*_weights.png`: long/mid/close effective contributions in R/G/B.
-- `alignment.json`: per-phase matrices, match quality, holding/fallback information.
+- `preview/align_mid_*.png`, `align_close_*.png`: wide projected into detail view,
+  original detail, global overlap, local-corrected overlap, flow reliability.
+- `alignment.json`: per-phase matrices, reprojection errors, holding/fallback
+  information, and raw/smoothed view footprints.
 - `timeline.json`: output frame, segment, source phase/frame indices, zoom progress,
-  field-of-view quad, and coverage. Unwrapped phase increases across both legs.
-- `run_report.json`: status, video metadata, missing alignment counts, total time.
+  field-of-view quad, coverage, and local-flow quality. Unwrapped phase increases across both legs.
+- `run_report.json`: status, video metadata, missing alignment counts, CPU alignment/flow time, composition/encoding time, total time.
 
 All outputs use fixed paths and are overwritten on a rerun. Existing static-photo
 alpha blending, DA3/point-cloud pipelines, and original source videos are retained.
+
+## GPU 6 composition
+
+The batch entry defaults to physical GPU 6 before importing torch, and respects
+an explicit shell mask. To ensure the requested card is used:
+
+```bash
+CUDA_VISIBLE_DEVICES=6 python run_test_video_spiral_blend.py
+```
+
+`cuda:0` is the logical index within that visible set. There is no NCCL or
+multi-GPU communication. SIFT, LK, residual DIS flow, video decoding, and MP4
+encoding remain on CPU; remapping, linear-color conversion, mip filtering and
+alpha composition run on the GPU. Only output RGB is read back each video frame;
+weights are downloaded for the sparse diagnostic PNGs only. Expect extra CPU
+work from per-frame matching and bidirectional local flow. GPU acceleration does
+not remove those costs.
+
+For comparisons, set `local_alignment=false` to disable local flow,
+`trajectory_smoothing=0` to disable framing smoothing, or `blend_device="cpu"` to
+select the original OpenCV renderer. The Python helper defaults to CPU for
+backward compatibility; the user-facing batch entry enables GPU 6 by default.

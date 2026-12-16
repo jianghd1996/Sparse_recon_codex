@@ -4,6 +4,7 @@ Source videos supply all motion. 2D homographies align each phase's lens views;
 this does not estimate 3D poses or add physical camera height/translation.
 """
 import json
+import os
 from pathlib import Path
 import time
 
@@ -13,6 +14,7 @@ from PIL import Image
 
 from .color_alignment import to_linear,to_srgb
 from .depth_pointcloud import fit_video_hw
+from .video_spatial_alignment import LocalRefiner,residual_remap,smooth_geometry,save_alignment_preview
 
 NAMES = ('long','mid','close')
 
@@ -122,8 +124,11 @@ class PairAligner:
         quad = project_quad(native,detail_hw)
         if cv2.contourArea(quad.astype(np.float32)) > 1.25*base_hw[0]*base_hw[1]:
             raise ValueError('Detail footprint is larger than its wider source')
+        projected = cv2.perspectiveTransform(pd[keep].reshape(-1,1,2).astype(np.float64),h).reshape(-1,2)
+        errors = np.linalg.norm(projected-pb[keep],axis=1)
         return native,(pb[keep].astype(np.float32),pd[keep].astype(np.float32)),dict(
-            matches=len(pb),inliers=int(keep.sum()))
+            matches=len(pb),inliers=int(keep.sum()),median_error_px=float(np.median(errors)),
+            p95_error_px=float(np.percentile(errors,95)),error_space='matching base pixels')
 
     def estimate(self,gb,gd,sb,sd,base_hw,detail_hw):
         kd,dd = self.sift.detectAndCompute(gd,None)
@@ -220,7 +225,7 @@ class FrameBlender:
                 mask[[0,-1],:] = 0;mask[:,[0,-1]] = 0
             self.masks.append(mask)
 
-    def render(self,images,homographies,quad,out_hw):
+    def render(self,images,homographies,quad,out_hw,residuals=None,download_weights=True):
         h,w = out_hw
         target = cv2.getPerspectiveTransform(quad.astype(np.float32),corners(out_hw).astype(np.float32))
         color = np.zeros((h,w,3),np.float32)
@@ -229,6 +234,8 @@ class FrameBlender:
             if source_to_long is None:
                 continue
             matrix = target@source_to_long
+            native_matrix = matrix.copy()
+            mip_scale = 1.
             rgb,alpha = to_linear(image)*mask[:,:,None],mask
             inverse = np.linalg.inv(matrix)
             q = inverse@np.array([w/2,h/2,1.])
@@ -240,20 +247,30 @@ class FrameBlender:
                     break
                 rgb,alpha = cv2.pyrDown(rgb),cv2.pyrDown(alpha)
                 matrix = matrix@np.diag([2.,2.,1.])
-            warped = cv2.warpPerspective(rgb,matrix,(w,h),flags=cv2.INTER_LINEAR)
-            a = cv2.warpPerspective(alpha,matrix,(w,h),flags=cv2.INTER_LINEAR).clip(0,1)
+                mip_scale *= 2.
+            correction = residuals[i] if residuals is not None else None
+            if correction is None:
+                warped = cv2.warpPerspective(rgb,matrix,(w,h),flags=cv2.INTER_LINEAR)
+                a = cv2.warpPerspective(alpha,matrix,(w,h),flags=cv2.INTER_LINEAR).clip(0,1)
+            else:
+                mx,my,reliability = residual_remap(native_matrix,correction,out_hw)
+                mx,my = mx/mip_scale,my/mip_scale
+                warped = cv2.remap(rgb,mx,my,cv2.INTER_LINEAR)*reliability[:,:,None]
+                a = cv2.remap(alpha,mx,my,cv2.INTER_LINEAR).clip(0,1)*reliability
             color = warped+color*(1-a[:,:,None])
             weights *= 1-a[:,:,None]
             weights[:,:,i] += a
         coverage = weights.sum(2)
         np.divide(color,coverage[:,:,None],out=color,where=coverage[:,:,None] > 1e-8)
         np.divide(weights,coverage[:,:,None],out=weights,where=coverage[:,:,None] > 1e-8)
-        return to_srgb(color),weights,float((coverage > 1e-8).mean())
+        return to_srgb(color),weights if download_weights else None,float((coverage > 1e-8).mean())
 
 
 def run_spiral_case(case_dir, settings=None):
     cfg = dict(fps=None,frames_per_segment=None,feather_fraction=.08,
-               match_interval=8,match_max_side=960,max_hold_frames=3)
+               match_interval=1,match_max_side=960,max_hold_frames=1,
+               local_alignment=True,flow_max_side=640,flow_fb_threshold=1.5,
+               flow_max_shift=24.,trajectory_smoothing=2.,blend_device="cpu")
     cfg.update(settings or {})
     case = Path(case_dir)
     if not case.is_dir():
@@ -279,6 +296,15 @@ def run_spiral_case(case_dir, settings=None):
             raise ValueError('Each output segment needs at least two frames')
         hw = fit_video_hw([r.hw for r in readers])
         h,w = hw
+        if cfg['blend_device'] == 'cpu':
+            blender = FrameBlender([r.hw for r in readers],cfg['feather_fraction'])
+        else:
+            from .video_gpu_blend import TensorFrameBlender
+            blender = TensorFrameBlender([r.hw for r in readers],cfg['feather_fraction'],cfg['blend_device'])
+        report['blend_device'] = str(cfg['blend_device'])
+        report['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
+        report['matching_backend'] = 'opencv_cpu'
+        report['flow_backend'] = 'opencv_cpu' if cfg['local_alignment'] else 'disabled'
         output_paths = [output/'spiral_long_to_close.mp4',output/'spiral_close_to_long.mp4',output/'spiral_roundtrip.mp4']
         for path in output_paths:
             writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w+w%2,h+h%2))
@@ -286,68 +312,101 @@ def run_spiral_case(case_dir, settings=None):
             if not writer.isOpened():
                 raise RuntimeError(f'Cannot open output video {path}')
         aligners = [PairAligner(cfg['match_interval'],cfg['match_max_side'],cfg['max_hold_frames']) for _ in range(3)]
-        blender = FrameBlender([r.hw for r in readers],cfg['feather_fraction'])
-        for pattern in ['in_*.png','out_*.png']:
+        for pattern in ['in_*.png','out_*.png','align_*.png']:
             for path in preview.glob(pattern):
                 path.unlink()
         geometry = []
         last_mid,last_close = None,None
+        alignment_started = time.perf_counter()
+        # Offline spatial alignment pass: estimate every phase before smoothing
+        # the virtual framing trajectory. Pixel warps retain the raw estimates.
+        for j in range(count):
+            phase = j/(count-1)
+            images = [r.at_phase(phase) for r in readers]
+            mid,mid_stats = aligners[0].update(images[0],images[1],j)
+            close_mid,close_stats = aligners[1].update(images[1],images[2],j)
+            direct_stats = None
+            close = mid@close_mid if mid is not None and close_mid is not None else None
+            if close is None:
+                if last_close is not None:
+                    aligners[2].h = last_close.copy()
+                close,direct_stats = aligners[2].update(images[0],images[2],j)
+            if mid is not None:
+                last_mid = mid.copy()
+            if close is not None:
+                last_close = close.copy()
+            if last_close is None:
+                records.append(dict(phase=phase,source_frames=[r.index for r in readers],
+                    mid=mid_stats,close_via_mid=close_stats,close_direct=direct_stats))
+                raise ValueError('Cannot align close to long at the first phase; check videos or matching settings')
+            qm = project_quad(last_mid,readers[1].hw) if last_mid is not None else None
+            qc = project_quad(last_close,readers[2].hw)
+            ql = corners(readers[0].hw)
+            if qm is None:
+                qm = interpolate_quad(ql,qc,.5)
+            quads = [ql,qm,qc]
+            homographies = [np.eye(3),mid,close]
+            geometry.append((homographies,quads))
+            records.append(dict(phase=phase,source_frames=[r.index for r in readers],mid=mid_stats,
+                close_via_mid=close_stats,close_direct=direct_stats,
+                detail_to_long=[m.tolist() if m is not None else None for m in homographies]))
+
+            if j == 0 or (j+1)%20 == 0 or j == count-1:
+                print(f'[Spatial align] {case.name} {j+1}/{count}',flush=True)
+        raw_geometry = geometry
+        geometry = smooth_geometry(raw_geometry,cfg['trajectory_smoothing'])
+        for row,raw,planned in zip(records,raw_geometry,geometry):
+            row['raw_view_quads'] = [q.tolist() for q in raw[1]]
+            row['planned_view_quads'] = [q.tolist() for q in planned[1]]
+        report['alignment_seconds'] = time.perf_counter()-alignment_started
+        refiner = LocalRefiner(cfg['flow_max_side'],cfg['flow_fb_threshold'],cfg['flow_max_shift']) if cfg['local_alignment'] else None
+        local_seconds,composition_seconds,encode_seconds = 0.,0.,0.
         for segment in range(2):
             for j in range(count):
                 phase = j/(count-1)
                 images = [r.at_phase(phase) for r in readers]
-                if segment == 0:
-                    mid,mid_stats = aligners[0].update(images[0],images[1],j)
-                    close_mid,close_stats = aligners[1].update(images[1],images[2],j)
-                    direct_stats = None
-                    close = mid@close_mid if mid is not None and close_mid is not None else None
-                    if close is None:
-                        if last_close is not None:
-                            aligners[2].h = last_close.copy()
-                        close,direct_stats = aligners[2].update(images[0],images[2],j)
-                    if mid is not None:
-                        last_mid = mid.copy()
-                    if close is not None:
-                        last_close = close.copy()
-                    if last_close is None:
-                        records.append(dict(phase=phase,source_frames=[r.index for r in readers],
-                            mid=mid_stats,close_via_mid=close_stats,close_direct=direct_stats))
-                        raise ValueError('Cannot align close to long at the first phase; check videos or matching settings')
-                    qm = project_quad(last_mid,readers[1].hw) if last_mid is not None else None
-                    qc = project_quad(last_close,readers[2].hw)
-                    ql = corners(readers[0].hw)
-                    if qm is None:
-                        qm = interpolate_quad(ql,qc,.5)
-                    quads = [ql,qm,qc]
-                    homographies = [np.eye(3),mid,close]
-                    geometry.append((homographies,quads))
-                    records.append(dict(phase=phase,source_frames=[r.index for r in readers],mid=mid_stats,
-                        close_via_mid=close_stats,close_direct=direct_stats,
-                        detail_to_long=[m.tolist() if m is not None else None for m in homographies]))
-                else:
-                    homographies,quads = geometry[j]
+                homographies,quads = geometry[j]
                 t = .5-.5*np.cos(np.pi*phase)
                 progress = t if segment == 0 else 1-t
                 quad = zoom_quad(quads,progress)
-                rgb,weights,coverage = blender.render(images,homographies,quad,hw)
+                residuals,local_stats = [None,None,None],{}
+                if refiner is not None:
+                    local_started = time.perf_counter()
+                    for lens in [1,2]:
+                        if homographies[lens] is None:
+                            continue
+                        correction,quality,diagnostic = refiner.compute(images[0],images[lens],homographies[lens])
+                        residuals[lens] = correction
+                        local_stats[NAMES[lens]] = quality
+                        if segment == 0 and j in {0,count//2,count-1}:
+                            save_alignment_preview(diagnostic,preview/f'align_{NAMES[lens]}_{j:06d}.png')
+                    local_seconds += time.perf_counter()-local_started
+                composition_started = time.perf_counter()
+                rgb,weights,coverage = blender.render(images,homographies,quad,hw,residuals,
+                    download_weights=(j in {0,count//2,count-1}))
+                composition_seconds += time.perf_counter()-composition_started
                 timeline.append(dict(output_frame=segment*count+j,segment=segment,phase=phase,
                     unwrapped_phase=segment+phase,zoom_progress=progress,
-                    source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist()))
+                    source_frames=[r.index for r in readers],coverage=coverage,target_quad_in_long=quad.tolist(),
+                    local_alignment=local_stats))
                 if j in {0,count//2,count-1}:
                     stem = f'{"in" if segment == 0 else "out"}_{j:06d}'
                     Image.fromarray(rgb).save(preview/f'{stem}.png')
                     Image.fromarray(np.rint(weights*255).clip(0,255).astype(np.uint8)).save(preview/f'{stem}_weights.png')
+                encode_started = time.perf_counter()
                 bgr = cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
                 if h%2 or w%2:
                     bgr = cv2.copyMakeBorder(bgr,0,h%2,0,w%2,cv2.BORDER_CONSTANT)
                 writers[segment].write(bgr);writers[2].write(bgr)
+                encode_seconds += time.perf_counter()-encode_started
                 if j == 0 or (j+1)%20 == 0 or j == count-1:
                     print(f'[Spiral blend] {case.name} {segment+1}/2 {j+1}/{count}; phase={phase:.3f}; zoom={progress:.3f}; coverage={coverage:.3f}',flush=True)
         report.update(status='ok',fps=fps,frames_per_segment=count,total_frames=count*2,
             render_hw=list(hw),input_videos={name:dict(frames=r.count,fps=r.fps,hw=list(r.hw)) for name,r in zip(NAMES,readers)},
             unavailable_mid_phases=sum(row['detail_to_long'][1] is None for row in records),
             unavailable_close_phases=sum(row['detail_to_long'][2] is None for row in records),
-            outputs=[str(path) for path in output_paths])
+            outputs=[str(path) for path in output_paths],local_alignment_seconds=local_seconds,
+            composition_seconds=composition_seconds,encode_seconds=encode_seconds)
     except Exception as error:
         report.update(status='failed',error=str(error))
         raise
